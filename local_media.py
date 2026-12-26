@@ -188,22 +188,43 @@ def audio_block(src, first, stop, deadline):
           f"atrim=start_pts={first}:end_pts={stop},ashowinfo")
     p = run([*_input(src, src.audio, seek), "-vn", "-af", af,
              "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"], deadline)
-    stamps = re.findall(
+    stamps = [(int(pts), int(size)) for pts, size in re.findall(
         rb"^\[Parsed_ashowinfo_\d+ @ [^\r\n\]]+\][ \t]+\[info\][ \t]+n:[ \t]*\d+[ \t]+"
         rb"pts:[ \t]*(-?\d+)[ \t][^\r\n]*?nb_samples:[ \t]*(\d+)\b",
-        p.stderr, re.MULTILINE)
+        p.stderr, re.MULTILINE)]
     if not stamps and not p.stdout:
         return b"", []
-    if not stamps or int(stamps[0][0]) != first:
+    if not stamps or (stamps[0][0] != first and not (first <= 0 and first < stamps[0][0] < stop)):
         raise MediaError("Audio does not start on the requested sample boundary")
-    count = 0
+    if len(p.stdout) != 2 * sum(size for _, size in stamps):
+        raise MediaError("Inconsistent decoded audio sample count")
+    overlap_limit = (int(src.audio.time_base * SAMPLE_RATE)
+                     if src.audio.time_base > Fraction(1, SAMPLE_RATE) else 0)
+    cursor = first
+    raw_offset = 0
+    prev_pts = None
+    out = bytearray()
     discontinuities = []
     for pts, size in stamps:
-        if int(pts) != first + count:
-            discontinuities.append(first + count)
-        count += int(size)
-    if len(p.stdout) != 2 * count or count > stop - first:
-        raise MediaError("Inconsistent decoded audio sample count")
-    if count < stop - first and int(stamps[-1][0]) + int(stamps[-1][1]) >= stop:
-        raise MediaError("Audio timestamp gap prevents contiguous extraction")
-    return p.stdout, discontinuities
+        if pts >= stop or pts + size > stop:
+            raise MediaError("Inconsistent decoded audio sample count")
+        if pts > cursor:
+            discontinuities.append((cursor, pts))
+            out.extend(b"\x00\x00" * (pts - cursor))
+            cursor = pts
+        elif pts < cursor:
+            overlap = cursor - pts
+            if prev_pts is None or pts < prev_pts or overlap > overlap_limit:
+                raise MediaError("Inconsistent decoded audio sample count")
+            discontinuities.append((pts, cursor))
+            if size > overlap:
+                out.extend(p.stdout[raw_offset + 2 * overlap:raw_offset + 2 * size])
+                cursor = pts + size
+            raw_offset += 2 * size
+            prev_pts = pts
+            continue
+        out.extend(p.stdout[raw_offset:raw_offset + 2 * size])
+        raw_offset += 2 * size
+        cursor += size
+        prev_pts = pts
+    return bytes(out), discontinuities

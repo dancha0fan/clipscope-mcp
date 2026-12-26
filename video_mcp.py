@@ -83,7 +83,8 @@ def _frame(src, start, end, rate, index, count, width, deadline):
     """Group the half-open range of target indices mapping to one source frame."""
     target = start + index / rate
     video = src.video
-    if video.start is not None and target < video.start:
+    if (video.start is not None and target < video.start
+            and not (src.origin < 0 and video.start <= -src.origin)):
         stop = min(count, math.ceil((video.start - start) * rate))
         reason = "before_video_start"
     elif video.end is not None and target >= video.end:
@@ -116,14 +117,18 @@ def _audio_window(src, start, end):
         return 0, 0, "no_track"
     left = max(start, track.start) if track.start is not None else start
     right = min(end, track.end) if track.end is not None else end
-    if sample(left) >= sample(right):
+    first = sample(left)
+    if src.origin < 0 and first < 0:
+        first = 0
+    stop = sample(right)
+    if first >= stop:
         return 0, 0, "outside_stream" if left >= right else "no_samples"
     status = "complete"
     if right < end:
         status = "stream_end"
     elif left > start:
         status = "late_start"
-    return sample(left), sample(right), status
+    return first, stop, status
 
 
 def _wav(pcm):
@@ -235,7 +240,7 @@ class Page:
             if next_pos < self.pos:
                 raise MediaError("Audio ended before the continuation point")
             self.pcm.extend(raw[2 * offset:2 * (next_pos - left)])
-            self.irregular |= any(self.pos <= p < next_pos for p in deviations)
+            self.irregular |= any(start < next_pos and end > self.pos for start, end in deviations)
             self.pos = next_pos
             if self.pos == self.audio_stop:
                 break

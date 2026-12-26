@@ -1,50 +1,48 @@
 # ClipScope MCP
 
-**Bring video preprocessing back to your machine.**
+A local video preprocessing MCP server. It runs FFmpeg and FFprobe on your machine to extract frames and audio clips before handing them to a model, skipping full-video uploads and remote transcoding.
 
 [简体中文](README.zh-CN.md) · [Download](https://github.com/dancha0fan/clipscope-mcp/releases/latest) · [Tool reference](docs/tools.md) · [MIT](LICENSE)
 
-## Why ClipScope?
+## Background
 
-In the Codex video workflow we observed with GPT-6.3 Astra, a video is first uploaded to a remote processing service, which extracts images and audio for the model. The model does not receive the original video directly through that workflow.
+When using Codex with GPT-6.3 Astra on a video, the client uploads the entire file to a remote service that splits out images and audio for the model. Large clips take a long time to upload and process.
 
-ClipScope replaces that preprocessing step with local FFmpeg and FFprobe calls. Your original video stays on disk; the client gives the model only the extracted frames and audio it needs. That removes the raw-video upload and remote preprocessing wait, without pretending to add native video capabilities to the model.
+ClipScope moves that step to your machine using local FFmpeg and FFprobe. The original video stays on disk, and the client only sends the extracted frames or audio segments to the model.
 
 ![Comparison: observed remote processing uploads an original video to a remote extractor; ClipScope extracts frames and audio locally before sending selected media to the model.](docs/flow-en.svg)
 
-### Beyond GPT-6.3 Astra
-
-ClipScope is a model-agnostic MCP server, not a GPT-6.3 Astra-specific video decoder. Other models can use it through MCP clients that support a local stdio server and can deliver the returned images or audio to the model. A vision-only model can request `frames` without audio. See the [standalone MCP setup](docs/tools.md#standalone-mcp--独立-mcp).
-
-Codex is the verified integration so far; compatibility with other clients and models depends on their media support and has not yet been tested.
+ClipScope works with any MCP client that can run a local stdio server and pass returned images or audio to a model. Vision-only models can request `frames` without audio; see the [standalone MCP setup](docs/tools.md#standalone-mcp--独立-mcp). So far it has only been tested end to end in Codex, so other clients depend on how they handle media tool results.
 
 ## What it does
 
-- **Overview first, detail on demand.** Sample the entire video sparsely, then inspect a specific moment with timestamped images or audio.
-- **Read in pages.** Request the sampling rate you want; continue with a cursor when a response exceeds its byte or time budget.
-- **Keep real timing.** Preserve source frame timestamps and audio sample ranges, and distinguish missing video at the end of a clip from decoding errors.
+- Sample sparse frames across a whole clip first, then pull closer frames or audio for specific timestamps.
+- Pick your own sampling rate and paginate with a cursor whenever a response hits its size or time limit.
+- Keep original frame timestamps and audio ranges, and report end-of-file gaps separately from decode errors.
 
-### Measured results
+## Measured timing
 
-| Single 4m 30s sample | Tool time |
+Tool preprocessing time on a single 4m 30s sample (excluding model inference):
+
+| Approach | Tool time |
 | --- | ---: |
-| Remote video workflow: metadata + three intervals | 37.824 s |
-| Local prototype: same metadata + three intervals | 2.904 s |
-| Current paged version: 11 overview frames | 0.817 s |
+| Remote video workflow (metadata + 3 intervals) | 37.824 s |
+| Local prototype (same metadata + 3 intervals) | 2.904 s |
+| Current paged version (11 overview frames) | 0.817 s |
 
-These are measured tool times, not end-to-end model response times. The original prototype failed the full overview; the current version fixed that case. Performance depends on the file, hardware, network and requested media. [Verification details](verification.md)
+Numbers are from one sample file and will vary with codec, hardware, network and requested media. See the [verification notes](verification.md).
 
 ## Quick start
 
-**Requirements:** Python 3.10+, FFmpeg and FFprobe on PATH; no pip dependencies. Tested with Codex CLI 0.180.0.
+Requires Python 3.10+ with FFmpeg and FFprobe on `PATH` (no pip packages needed). Tested on Codex CLI 0.180.0.
 
-1. Clone the repository into a private local directory.
+1. Clone the repository into a private local folder:
 
    ~~~sh
    git clone https://github.com/dancha0fan/clipscope-mcp.git
    ~~~
 
-2. In both `clipscope-mcp/mcp.json` and `clipscope-mcp/.mcp.json`, add the following `env` property to the existing `mcpServers.local_video` object, beside `command` and `args`. Replace the placeholder with an absolute directory containing only videos you intend to let the tool read. Keep this configured copy private.
+2. In both `clipscope-mcp/mcp.json` and `clipscope-mcp/.mcp.json`, add an `env` block to `mcpServers.local_video` alongside `command` and `args`, pointing to the absolute directory you want the server to read:
 
    ~~~json
    "env": {
@@ -52,25 +50,25 @@ These are measured tool times, not end-to-end model response times. The original
    }
    ~~~
 
-   On Windows, forward slashes in the path work well. No configured directory means no media access.
+   Forward slashes work on Windows. If `LOCAL_VIDEO_ROOT` is unset, the server refuses to read any media. Remove your local path before sharing the config.
 
-3. From the parent directory of your checkout, register and install.
+3. From the parent directory of your checkout, register the marketplace and install the plugin:
 
    ~~~sh
    codex plugin marketplace add ./clipscope-mcp
    codex plugin add clipscope-mcp@clipscope
    ~~~
 
-In Codex, select the ClipScope MCP plugin and ask:
+Open Codex, enable the ClipScope MCP plugin, and try:
 
 > Give me a timeline of demo.mp4. Then tell me what happens and what is said from 20 to 30 seconds.
 
 For other MCP clients or an existing marketplace, see [setup and tool reference](docs/tools.md).
 
-## Privacy and validation
+## Privacy and verification
 
-ClipScope's server does not upload the original video. Your MCP client may still transmit tool arguments, metadata and extracted frames or audio to a remote model. Local preprocessing is not the same as fully offline inference.
+ClipScope keeps the raw video file on your machine, though your MCP client still sends tool arguments, metadata and extracted frames or audio to the remote model. Treat it as local preprocessing rather than fully offline inference.
 
-26 offline regression tests passed. A real Codex smoke test confirmed native image and audio delivery and two-page continuation; the final public marketplace and ZIP were also installed in isolated Codex homes. [Test evidence](verification.md) · [Tool reference](docs/tools.md)
+The repo includes 26 offline regression tests and has been verified in Codex with isolated marketplace and ZIP installs. Details are in [verification.md](verification.md).
 
 Licensed under [MIT](LICENSE).

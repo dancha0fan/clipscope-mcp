@@ -145,7 +145,7 @@ def inspect(path, deadline=None):
 
 
 def _input(src, track, seek):
-    args = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-v", "info", "-xerror", "-copyts"]
+    args = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-v", "level+info", "-xerror", "-copyts"]
     if seek > 0:
         # Input -ss is relative to format.start_time. Keep source PTS through the filters.
         args += ["-ss", f"{math.floor(seek * 1_000_000)}us"]
@@ -163,13 +163,19 @@ def frame_at(src, target, width, deadline):
     p = run([*_input(src, src.video, target), "-an", "-frames:v", "1", "-vf", vf,
              "-fps_mode", "passthrough", "-threads:v", "1", "-c:v", "mjpeg",
              "-q:v", "3", "-f", "image2pipe", "pipe:1"], deadline)
-    stamp = re.search(rb"\[Parsed_showinfo_\d+ @ [^\]]+\]\s+n:\s*0\s+pts:\s*(-?\d+)\s", p.stderr)
-    if not stamp and not p.stdout and re.search(rb"frame=\s*0\b|Output file is empty", p.stderr):
+    stamp = re.search(
+        rb"^(\[Parsed_showinfo_\d+ @ [^\r\n\]]+\])[ \t]+\[info\][ \t]+n:[ \t]*0[ \t]+pts:[ \t]*(-?\d+)[ \t]",
+        p.stderr, re.MULTILINE)
+    if (not stamp and not p.stdout and
+            re.search(rb"^(?:\[[^\r\n\]]+\][ \t]+)?\[(?:info|warning)\][ \t]+"
+                      rb"(?:frame=[ \t]*0\b|Output file is empty)", p.stderr, re.MULTILINE)):
         return None
-    unit = re.search(rb"config in time_base:\s*(\d+/\d+)", p.stderr)
+    unit = (re.search(rb"^" + re.escape(stamp[1]) + rb"[ \t]+\[info\][ \t]+config in time_base:[ \t]*(\d+/\d+)\b",
+                      p.stderr, re.MULTILINE)
+            if stamp else None)
     if not stamp or not unit or Fraction(unit[1].decode()) != base or not p.stdout:
         raise MediaError("Cannot verify decoded frame and source PTS")
-    pts = int(stamp[1])
+    pts = int(stamp[2])
     if pts < tick:
         raise MediaError("Decoded frame precedes the requested timestamp")
     return pts, p.stdout
@@ -182,8 +188,10 @@ def audio_block(src, first, stop, deadline):
           f"atrim=start_pts={first}:end_pts={stop},ashowinfo")
     p = run([*_input(src, src.audio, seek), "-vn", "-af", af,
              "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"], deadline)
-    stamps = re.findall(rb"\[Parsed_ashowinfo_\d+ @ [^\]]+\]\s+n:\s*\d+\s+"
-                        rb"pts:\s*(-?\d+)\s.*?nb_samples:\s*(\d+)", p.stderr)
+    stamps = re.findall(
+        rb"^\[Parsed_ashowinfo_\d+ @ [^\r\n\]]+\][ \t]+\[info\][ \t]+n:[ \t]*\d+[ \t]+"
+        rb"pts:[ \t]*(-?\d+)[ \t][^\r\n]*?nb_samples:[ \t]*(\d+)\b",
+        p.stderr, re.MULTILINE)
     if not stamps and not p.stdout:
         return b"", []
     if not stamps or int(stamps[0][0]) != first:

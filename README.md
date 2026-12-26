@@ -12,6 +12,12 @@ ClipScope replaces that preprocessing step with local FFmpeg and FFprobe calls. 
 
 ![Comparison: observed remote processing uploads an original video to a remote extractor; ClipScope extracts frames and audio locally before sending selected media to the model.](docs/flow-en.svg)
 
+### Beyond GPT-6.3 Astra
+
+ClipScope is a model-agnostic MCP server, not a GPT-6.3 Astra-specific video decoder. Other models can use it through MCP clients that support a local stdio server and can deliver the returned images or audio to the model. A vision-only model can request `frames` without audio. See the [standalone MCP setup](docs/tools.md#standalone-mcp--独立-mcp).
+
+Codex is the verified integration so far; compatibility with other clients and models depends on their media support and has not yet been tested.
+
 ## What it does
 
 - **Overview first, detail on demand.** Sample the entire video sparsely, then inspect a specific moment with timestamped images or audio.

@@ -1,0 +1,525 @@
+"""Offline regression suite. Fixtures live only for the duration of the tests."""
+
+import base64
+import hashlib
+import io
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import wave
+from fractions import Fraction
+from pathlib import Path
+from unittest import mock
+
+import local_media as media
+import video_mcp as m
+
+ROOT = Path(__file__).resolve().parent
+SERVER = [sys.executable, "-B", str(ROOT / "video_mcp.py")]
+FFMPEG = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error"]
+VIDEO = ["-c:v", "libx264", "-threads:v", "1", "-pix_fmt", "yuv420p"]
+
+
+def command(args):
+    return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, check=True,
+                          timeout=45).stdout
+
+
+def generate(path, inputs, options=()):
+    args = FFMPEG.copy()
+    for source in inputs:
+        args.extend(["-f", "lavfi", "-i", source])
+    command([*args, *options, *VIDEO, str(path)])
+
+
+def make_fixtures(root):
+    colors = [f"color=c={color}:s=320x180:r=24:d=3" for color in ("red", "lime", "blue")]
+    sounds = ["sine=frequency=440:sample_rate=48000:duration=3", "anullsrc=r=48000:cl=mono:d=3",
+              "sine=frequency=880:sample_rate=48000:duration=3"]
+    generate(root / "fixture.mp4", colors + sounds, [
+        "-filter_complex", "[0:v][3:a][1:v][4:a][2:v][5:a]concat=n=3:v=1:a=1[v][a]",
+        "-map", "[v]", "-map", "[a]", "-c:a", "aac"])
+    generate(root / "sparse.mp4", ["color=green:s=96x64:r=1:d=76"], ["-g", "5"])
+    generate(root / "vfr.mp4", ["color=orange:s=96x64:r=10:d=2"], [
+        "-vf", "select='eq(n,0)+eq(n,1)+eq(n,4)+eq(n,9)+eq(n,14)+eq(n,18)'",
+        "-fps_mode", "vfr", "-bf", "0", "-g", "4"])
+    generate(root / "tail.mov", ["color=red:s=96x64:r=4:d=2.25",
+                                 "sine=frequency=733:sample_rate=44100:duration=34"], [
+        "-vf", "setpts=PTS+0.5/TB", "-fps_mode", "passthrough", "-c:a", "pcm_s16le"])
+    generate(root / "offset.mov", ["testsrc2=s=96x64:r=4:d=4",
+                                   "sine=frequency=500:sample_rate=48000:duration=1.5"], [
+        "-vf", "setpts=PTS+5/TB", "-af", "asetpts=PTS+5.5/TB",
+        "-fps_mode", "passthrough", "-c:a", "pcm_s16le"])
+    damaged = root / "damaged.mp4"
+    generate(damaged, ["testsrc2=s=96x64:r=10:d=6"], ["-g", "1"])
+    packets = json.loads(command(["ffprobe", "-v", "error", "-show_entries", "packet=pos,size",
+                                  "-of", "json", str(damaged)]))["packets"]
+    with damaged.open("r+b") as stream:
+        stream.seek(int(packets[50]["pos"]))
+        stream.write(b"\xff" * int(packets[50]["size"]))
+
+
+def summary(content):
+    return json.loads(content[0]["text"])
+
+
+def images(content):
+    return [base64.b64decode(x["data"], validate=True) for x in content if x["type"] == "image"]
+
+
+def pcm(content):
+    block = next((x for x in content if x["type"] == "audio"), None)
+    if block is None:
+        return b""
+    with wave.open(io.BytesIO(base64.b64decode(block["data"], validate=True))) as wav:
+        return wav.readframes(wav.getnframes())
+
+
+def request(name, args, ident=1):
+    return {"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+            "params": {"name": name, "arguments": args}}
+
+
+def exchange(messages, *options, root=None, server=SERVER, cwd=None):
+    env = os.environ.copy()
+    env.pop("LOCAL_VIDEO_ROOT", None)
+    if root is not None:
+        env["LOCAL_VIDEO_ROOT"] = str(root)
+    lines = [row if isinstance(row, str) else json.dumps(row) for row in messages]
+    p = subprocess.run([*server, *options], cwd=cwd, input="\n".join(lines) + "\n", capture_output=True,
+                       encoding="utf-8", timeout=45, check=True, env=env)
+    return [json.loads(x) for x in p.stdout.splitlines()]
+
+
+class Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix="local-video-")
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name) / "media"
+        cls.root.mkdir()
+        make_fixtures(cls.root)
+        cls.fixture = cls.root / "fixture.mp4"
+        cls.sha = hashlib.sha256(cls.fixture.read_bytes()).hexdigest()
+
+    def pages(self, *args, page_bytes, **kwargs):
+        cursor = None
+        seen = set()
+        while True:
+            result = m.read_segment(self.root, *args, **kwargs, cursor=cursor, page_bytes=page_bytes)
+            wire = json.dumps({"content": result, "isError": False}, separators=(",", ":")).encode()
+            self.assertLessEqual(len(wire), page_bytes)
+            s = summary(result)
+            self.assertNotIn("error", s)
+            cursor = s["next_cursor"]
+            self.assertEqual(s["status"], "partial" if cursor else "complete")
+            yield result
+            if cursor is None:
+                self.assertTrue(s["frames_done"] and s["audio_done"])
+                self.assertEqual(s["next_sample_index"], s["sample_count"])
+                return
+            self.assertNotIn(cursor, seen)
+            seen.add(cursor)
+            self.assertLess(len(seen), 200, "pagination did not finish")
+
+    def test_metadata(self):
+        _, r = m.probe(self.root, "fixture.mp4")
+        self.assertAlmostEqual(r["duration_seconds"], 9, places=2)
+        self.assertEqual((r["width"], r["height"], r["fps"], r["has_audio"]), (320, 180, 24, True))
+        self.assertEqual((r["video_duration_seconds"], r["audio_duration_seconds"]), (9, 9))
+
+    def test_frames_and_audio(self):
+        result = m.read_segment(self.root, "fixture.mp4", 1, 8, 0.5, 320, ["frames", "audio"])
+        s = summary(result)
+        self.assertEqual(len(s["frames"]), 4)
+        self.assertFalse(s["missing_frames"])
+        for frame in s["frames"]:
+            self.assertAlmostEqual(frame["requested_seconds"], frame["timestamp_seconds"], places=2)
+        self.assertEqual(len(images(result)), 4)
+        for image in images(result):
+            self.assertTrue(image.startswith(b"\xff\xd8"))
+        audio = next(x for x in result if x["type"] == "audio")
+        with wave.open(io.BytesIO(base64.b64decode(audio["data"]))) as wav:
+            self.assertEqual((wav.getnchannels(), wav.getframerate(), wav.getsampwidth()), (1, 16000, 2))
+            self.assertEqual(wav.getnframes(), 7 * 16000)
+            self.assertEqual(len(wav.readframes(7 * 16000)), 7 * 16000 * 2)
+
+    def test_non_grid_timestamp(self):
+        result = m.read_segment(self.root, "fixture.mp4", 3.123, 4, 1, 320, ["frames"])
+        frame = summary(result)["frames"][0]
+        self.assertGreaterEqual(frame["timestamp_seconds"], 3.123)
+        self.assertLess(frame["timestamp_seconds"], 3.17)
+        self.assertEqual(frame["timestamp_seconds"], 3.125)
+
+    def test_scope_and_invalid(self):
+        outside = self.root.parent / "outside.mp4"
+        outside.write_bytes(self.fixture.read_bytes())
+        for bad in ("../video_mcp.py", "../outside.mp4", str(outside), "https://example.com/a.mp4",
+                    "//host/share/movie.mp4", r"\\host\share\clip.mp4", "file:///tmp/example.mp4", ""):
+            with self.subTest(bad=bad), self.assertRaises((ValueError, OSError)):
+                m.probe(self.root, bad)
+        for root in ("", self.fixture, r"\\host\share"):
+            with self.assertRaises(ValueError):
+                m.probe(root, str(self.fixture))
+        with self.assertRaises(ValueError):
+            m.read_segment(self.root, "fixture.mp4", 8, 10)
+        self.assertEqual(m.probe(self.root, str(self.fixture))[0], self.fixture.resolve())
+        disguised = self.root / "playlist.mp4"
+        disguised.write_text("ffconcat version 1.0\nfile 'fixture.mp4'\n", encoding="utf-8")
+        with self.assertRaisesRegex(media.MediaError, "ffprobe failed"):
+            m.probe(self.root, disguised.name)
+
+    def test_original_108_targets_are_paged(self):
+        pages = list(self.pages("fixture.mp4", 0, 9, 12, 320, ["frames"], page_bytes=12000))
+        self.assertGreater(len(pages), 1)
+        frames = [f for page in pages for f in summary(page)["frames"]]
+        self.assertEqual([f["sample_index"] for f in frames], list(range(108)))
+        self.assertEqual([f["sample_end_index"] for f in frames], list(range(1, 109)))
+        self.assertEqual([f["pts"] * Fraction(f["time_base"]) for f in frames],
+                         [Fraction(i, 12) for i in range(108)])
+        self.assertEqual(sum(len(images(p)) for p in pages), 108)
+        self.assertFalse(any(summary(p)["missing_frames"] for p in pages))
+
+    def test_no_mutation(self):
+        m.read_segment(self.root, "fixture.mp4", 0, 1)
+        self.assertEqual(hashlib.sha256(self.fixture.read_bytes()).hexdigest(), self.sha)
+
+    def test_stdio_roundtrip(self):
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            request("read_segment", {"source": "fixture.mp4", "start_seconds": 0, "end_seconds": 1,
+                                     "modalities": ["frames", "audio"]}, 3)]
+        rows = exchange(messages, "--root", str(self.root))
+        self.assertEqual([x["id"] for x in rows], [1, 2, 3])
+        self.assertEqual(rows[0]["result"]["protocolVersion"], "2025-11-25")
+        tools = rows[1]["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["get_metadata", "read_segment"])
+        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in tools))
+        self.assertTrue({"cursor", "page_bytes", "page_seconds"} <=
+                        tools[1]["inputSchema"]["properties"].keys())
+        self.assertFalse(rows[2]["result"]["isError"])
+        self.assertEqual({x["type"] for x in rows[2]["result"]["content"]}, {"text", "image", "audio"})
+
+    def test_vfr_page_seams_match_source_pts(self):
+        args = ("vfr.mp4", 0, 1.9, 20, 128, ["frames"])
+        whole = m.read_segment(self.root, *args)
+        pages = list(self.pages(*args, page_bytes=2400))
+        self.assertGreater(len(pages), 1)
+        frames = [f for page in pages for f in summary(page)["frames"]]
+        missing = [f for page in pages for f in summary(page)["missing_frames"]]
+        self.assertEqual(frames, summary(whole)["frames"])
+        self.assertEqual(missing, summary(whole)["missing_frames"])
+        self.assertEqual([im for p in pages for im in images(p)], images(whole))
+        self.assertEqual(len(set(images(whole))), 1, "the source should have identical pictures")
+        pts = json.loads(command(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                  "-show_entries", "frame=pts", "-of", "json",
+                                  str(self.root / "vfr.mp4")]))["frames"]
+        ticks = [x["pts"] for x in pts]
+        self.assertEqual([f["pts"] for f in frames], ticks)
+        base = Fraction(m.probe(self.root, args[0])[1]["video_time_base"])
+        actual = [(i, f.get("pts")) for f in frames + missing
+                  for i in range(f["sample_index"], f["sample_end_index"])]
+        expected = [(i, next((t for t in ticks if t * base >= Fraction(i, 20)), None))
+                    for i in range(38)]
+        self.assertEqual(actual, expected)
+
+    def test_sparse_and_no_audio(self):
+        result = m.read_segment(self.root, "sparse.mp4", 0, 76, 0.04)
+        s = summary(result)
+        self.assertEqual([f["timestamp_seconds"] for f in s["frames"]], [0, 25, 50, 75])
+        self.assertFalse(s["has_source_audio"])
+        self.assertEqual(s["audio_status"], "no_track")
+        self.assertIsNone(s["audio"])
+        self.assertFalse(pcm(result))
+        only = summary(m.read_segment(self.root, "sparse.mp4", 0, 76, modalities=["audio"]))
+        self.assertEqual((only["audio_status"], only["next_cursor"]), ("no_track", None))
+
+    def test_extreme_finite_rates_and_exact_end(self):
+        tiny = m.read_segment(self.root, "fixture.mp4", 0, 1, 5e-324, 128, ["frames"])
+        self.assertEqual(len(images(tiny)), 1)
+        huge = summary(m.read_segment(self.root, "fixture.mp4", 0, 0.1, 1e308, 128, ["frames"]))
+        self.assertEqual(len(huge["frames"]), 3)
+        self.assertEqual(huge["next_sample_index"], 10 ** 307)
+        self.assertEqual(huge["missing_frames"][-1]["sample_end_index"], 10 ** 307)
+        edges = summary(m.read_segment(self.root, "fixture.mp4", 0.1, 0.4, 10, 128, ["frames"]))
+        self.assertEqual([f["requested_seconds"] for f in edges["frames"]], [0.1, 0.2, 0.3])
+        after = summary(m.read_segment(self.root, "fixture.mp4", 0.12500001, 0.2, 1, 128, ["frames"]))
+        self.assertEqual(after["frames"][0]["timestamp_seconds"], 1 / 6)
+
+    def test_distinct_stream_ends_and_empty_tail(self):
+        meta = m.probe(self.root, "tail.mov")[1]
+        self.assertEqual((meta["duration_seconds"], meta["video_start_seconds"],
+                          meta["video_duration_seconds"], meta["video_end_seconds"]), (34, 0.5, 2.25, 2.75))
+        content = m.read_segment(self.root, "tail.mov", 1.625, 6.625)
+        s = summary(content)
+        self.assertEqual([f["timestamp_seconds"] for f in s["frames"]], [1.75])
+        tail = s["missing_frames"][0]
+        self.assertEqual((tail["sample_index"], tail["sample_end_index"]), (1, 5))
+        self.assertEqual(tail["reason"], "no_later_frame")
+        self.assertEqual((s["audio_status"], len(pcm(content))), ("complete", 5 * 32000))
+        with mock.patch.object(media, "frame_at", side_effect=AssertionError("outside stream")):
+            before = summary(m.read_segment(self.root, "tail.mov", 0, 0.5, 4, 128, ["frames"]))
+            self.assertEqual(before["missing_frames"][0]["reason"], "before_video_start")
+            after = summary(m.read_segment(self.root, "tail.mov", 2.75, 34, 40, 128, ["frames"]))
+            self.assertEqual(after["missing_frames"][0]["reason"], "video_ended")
+            self.assertEqual(after["missing_frames"][0]["sample_end_index"], 1250)
+
+    def test_nonzero_origin_and_shorter_audio(self):
+        meta = m.probe(self.root, "offset.mov")[1]
+        self.assertEqual((meta["source_start_seconds"], meta["video_start_seconds"],
+                          meta["audio_start_seconds"], meta["audio_end_seconds"]), (5, 0, 0.5, 2))
+        result = m.read_segment(self.root, "offset.mov", 0, 3.5)
+        s = summary(result)
+        self.assertEqual([f["timestamp_seconds"] for f in s["frames"]], [0, 1, 2, 3])
+        self.assertEqual([f["pts"] * Fraction(f["time_base"]) for f in s["frames"]], [5, 6, 7, 8])
+        self.assertEqual(s["audio_status"], "stream_end")
+        self.assertEqual((s["audio"]["start_sample"], s["audio"]["end_sample"]), (8000, 32000))
+        self.assertEqual(len(pcm(result)), 24000 * 2)
+        empty = summary(m.read_segment(self.root, "offset.mov", 2.5, 3, modalities=["audio"]))
+        self.assertEqual((empty["audio_status"], empty["audio"]), ("outside_stream", None))
+
+    def test_audio_pages_equal_continuous_pcm(self):
+        for name, start, end in (("tail.mov", 0.12345, 33.0312), ("fixture.mp4", 0.11111, 8.991)):
+            with self.subTest(name=name):
+                args = (name, start, end, 1, 128, ["audio"])
+                whole = m.read_segment(self.root, *args, page_bytes=2 * 1024 * 1024)
+                pages = list(self.pages(*args, page_bytes=121003))
+                self.assertGreater(len(pages), 1)
+                pos = math.ceil(Fraction(str(start)) * 16000)
+                last = math.ceil(Fraction(str(end)) * 16000)
+                sequential = command([*FFMPEG, "-i", str(self.root / name), "-map", "0:a:0",
+                                      "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1"])
+                reference = sequential[2 * pos:2 * last]
+                for i, page in enumerate(pages):
+                    s = summary(page)
+                    self.assertEqual(s["audio_status"], "complete" if i == len(pages)-1 else "partial")
+                    audio = s["audio"]
+                    self.assertEqual(audio["start_sample"], pos)
+                    self.assertEqual(audio["sample_count"], len(pcm(page)) // 2)
+                    pos += audio["sample_count"]
+                    self.assertEqual(audio["end_sample"], pos)
+                self.assertEqual(pos, last)
+                joined = b"".join(pcm(p) for p in pages)
+                self.assertEqual(len(joined), len(reference))
+                self.assertTrue(joined == pcm(whole), "PCM changed at a page boundary")
+                self.assertTrue(joined == reference, "PCM differs from continuous FFmpeg output")
+
+    def test_mixed_page_budget_and_progress(self):
+        args = ("fixture.mp4", 0, 1.25, 9, 320, ["frames", "audio"])
+        whole = m.read_segment(self.root, *args)
+        pages = list(self.pages(*args, page_bytes=8192))
+        self.assertEqual(summary(pages[0])["audio_status"], "pending")
+        self.assertTrue(any(summary(p)["audio_status"] == "partial" for p in pages))
+        self.assertEqual([f for p in pages for f in summary(p)["frames"]], summary(whole)["frames"])
+        self.assertEqual([im for p in pages for im in images(p)], images(whole))
+        self.assertTrue(b"".join(pcm(p) for p in pages) == pcm(whole))
+        with self.assertRaisesRegex(media.MediaError, "page_bytes"):
+            m.read_segment(self.root, *args, page_bytes=512)
+        with self.assertRaisesRegex(media.MediaError, "page_bytes"):
+            m.read_segment(self.root, "fixture.mp4", 0, 1, modalities=["audio"], page_bytes=512)
+
+    def test_cursor_binding_and_tampering(self):
+        sample = self.root / "change.mp4"
+        sample.write_bytes(self.fixture.read_bytes())
+        args = dict(source=sample.name, start_seconds=0, end_seconds=3, fps=4, width=320,
+                    modalities=["frames"], page_bytes=4096)
+        first = summary(m.read_segment(self.root, **args))
+        cursor = first["next_cursor"]
+        self.assertTrue(cursor)
+        for token in ("", "!", " " + cursor, cursor + "=", cursor[:-1],
+                      ("A" if cursor[0] != "A" else "B") + cursor[1:]):
+            with self.subTest(token=token[:2]), self.assertRaisesRegex(ValueError, "cursor"):
+                m.read_segment(self.root, **args, cursor=token)
+        for key, value in (("source", "fixture.mp4"), ("start_seconds", 0.1), ("end_seconds", 4),
+                           ("fps", 5), ("width", 400), ("modalities", ["frames", "audio"])):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "cursor"):
+                m.read_segment(self.root, **(args | {key: value}), cursor=cursor)
+        more = summary(m.read_segment(self.root, **(args | {"page_bytes": 9000}), cursor=cursor))
+        self.assertEqual(more["frames"][0]["sample_index"], first["next_sample_index"])
+        stat = sample.stat()
+        os.utime(sample, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+        with mock.patch.object(media, "inspect", side_effect=AssertionError("replaced source")):
+            with self.assertRaisesRegex(ValueError, "cursor"):
+                m.read_segment(self.root, **args, cursor=cursor)
+
+    def test_source_change_during_read(self):
+        path = self.root / "during.mp4"
+        path.write_bytes(self.fixture.read_bytes())
+        original = media.frame_at
+
+        def change(*args):
+            value = original(*args)
+            stat = path.stat()
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+            return value
+
+        with mock.patch.object(media, "frame_at", change), self.assertRaisesRegex(ValueError, "changed"):
+            m.read_segment(self.root, path.name, 0, 1, modalities=["frames"])
+
+    def test_invalid_arguments(self):
+        args = dict(source="fixture.mp4", start_seconds=0, end_seconds=1)
+        for key, values in {
+            "start_seconds": [-1, 1, True, "0", float("nan")],
+            "end_seconds": [0, -1, float("inf"), 10**400],
+            "fps": [0, -1, float("nan"), float("inf"), -float("inf"), False, "1", None],
+            "width": [True, 1, 961, 480.0],
+            "modalities": ["audio", [], ["text"], ["frames", "frames"]],
+            "page_bytes": [False, 0, -2, 2.5, m.MAX_PAGE_BYTES + 1],
+            "page_seconds": [True, 0, float("inf"), m.MAX_PAGE_SECONDS + 1],
+        }.items():
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    m.read_segment(self.root, **(args | {key: value}))
+
+    def test_real_corruption_preserves_completed_frames(self):
+        invalid = self.root / "invalid.mp4"
+        invalid.write_bytes(b"invalid media")
+        with self.assertRaisesRegex(media.MediaError, "ffprobe failed"):
+            m.probe(self.root, invalid.name)
+        result = m.read_segment(self.root, "damaged.mp4", 0, 6, width=128)
+        s = summary(result)
+        self.assertEqual((s["status"], s["stop_reason"]), ("partial", "error"))
+        self.assertIn("ffmpeg failed (exit", s["error"])
+        self.assertTrue(images(result))
+        self.assertEqual(len(images(result)), s["next_sample_index"])
+        self.assertFalse(s["missing_frames"])
+        with self.assertRaisesRegex(media.MediaError, "ffmpeg failed"):
+            m.read_segment(self.root, "damaged.mp4", 0, 6, width=128, cursor=s["next_cursor"])
+
+    def test_nonzero_exit_is_never_eof(self):
+        for code in (-22, 4294967274, 1):
+            failed = subprocess.CompletedProcess([], code, b"", b"frame= 0\nOutput file is empty")
+            with mock.patch.object(subprocess, "run", return_value=failed):
+                with self.assertRaisesRegex(media.MediaError, f"exit {code}"):
+                    media.run(["ffmpeg"])
+
+    def test_command_timeout_and_zero_progress(self):
+        with mock.patch.object(media, "TIMEOUT", 0.05), self.assertRaisesRegex(media.MediaError, "timed out"):
+            media.run([sys.executable, "-B", "-c", "import time; time.sleep(5)"])
+        with self.assertRaisesRegex(media.PageTimeout, "page_seconds"):
+            m.read_segment(self.root, "fixture.mp4", 0, 1, page_seconds=1e-12)
+
+    def test_time_budget_resumes_before_unread_target(self):
+        frame_at = media.frame_at
+
+        def expired(src, target, width, deadline):
+            return frame_at(src, target, width, deadline if not target else time.monotonic() - 1)
+
+        with mock.patch.object(media, "frame_at", expired):
+            first = summary(m.read_segment(self.root, "fixture.mp4", 0, 2, modalities=["frames"]))
+        self.assertEqual((first["next_sample_index"], first["stop_reason"]), (1, "time_budget"))
+        rest = m.read_segment(self.root, "fixture.mp4", 0, 2, modalities=["frames"],
+                              cursor=first["next_cursor"])
+        self.assertEqual(summary(rest)["frames"][0]["sample_index"], 1)
+        self.assertIsNone(summary(rest)["next_cursor"])
+
+    def test_time_budget_keeps_completed_audio_block(self):
+        decode = media.audio_block
+
+        def expired(src, first, stop, deadline):
+            return decode(src, first, stop, deadline if first == 0 else time.monotonic() - 1)
+
+        args = (self.root, "fixture.mp4", 0, 9)
+        with mock.patch.object(media, "audio_block", expired):
+            first = m.read_segment(*args, modalities=["audio"])
+        s = summary(first)
+        self.assertEqual((s["stop_reason"], s["audio_status"]), ("time_budget", "partial"))
+        self.assertEqual(s["audio"]["end_sample"], media.BLOCK_SAMPLES)
+        rest = m.read_segment(*args, modalities=["audio"], cursor=s["next_cursor"])
+        self.assertEqual(summary(rest)["audio"]["start_sample"], media.BLOCK_SAMPLES)
+        self.assertEqual(summary(rest)["audio_status"], "complete")
+        self.assertTrue(pcm(first) + pcm(rest) == pcm(m.read_segment(*args, modalities=["audio"])))
+
+    def test_stdio_missing_root_and_protocol_errors(self):
+        args = {"source": "fixture.mp4"}
+        query = request("get_metadata", args)
+        rows = exchange([query, "{", [], {"id": 2, "method": "unknown"},
+                         {"id": 3, "method": "tools/call", "params": []}, {"id": 4, "method": "ping"}])
+        self.assertTrue(rows[0]["result"]["isError"])
+        self.assertIn("LOCAL_VIDEO_ROOT", rows[0]["result"]["content"][0]["text"])
+        self.assertEqual([row["error"]["code"] for row in rows[1:5]], [-32700, -32600, -32601, -32602])
+        self.assertEqual(rows[-1]["result"], {})
+        rows = exchange([query, request("get_metadata", {"source": "missing.mp4"}, 2),
+                         request("get_metadata", args | {"root": ".."}, 3)], root=self.root)
+        self.assertFalse(rows[0]["result"]["isError"])
+        self.assertTrue(rows[1]["result"]["isError"])
+        self.assertTrue(rows[2]["result"]["isError"])
+        self.assertNotIn(str(self.root), str(rows))
+
+    def test_plugin_manifests(self):
+        portable = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        overlay = json.loads((ROOT / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+        schemas = "https://agent-plugins.org/schemas/1.0.0/"
+        self.assertEqual(portable.pop("$schema"), schemas + "plugin.schema.json")
+        self.assertEqual(overlay.pop("skills"), "./skills/")
+        self.assertEqual(overlay.pop("mcpServers"), "./.mcp.json")
+        self.assertEqual(overlay, portable)
+        self.assertEqual((portable["name"], portable["version"]), (m.NAME, m.VERSION))
+        self.assertEqual(portable["license"], "MIT")
+        market = json.loads((ROOT / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
+        self.assertEqual(market["name"], "clipscope")
+        self.assertEqual(len(market["plugins"]), 1)
+        entry = market["plugins"][0]
+        self.assertEqual(entry["name"], m.NAME)
+        self.assertEqual(entry["source"], {"source": "local", "path": "./"})
+        skill = (ROOT / "skills/local-video/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("name: local-video\n", skill)
+        self.assertIn("get_metadata", skill)
+        self.assertIn("read_segment", skill)
+        servers = json.loads((ROOT / "mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(servers.pop("$schema"), schemas + "mcp.schema.json")
+        self.assertEqual(servers["mcpServers"]["local_video"].pop("type"), "stdio")
+        self.assertEqual(servers, json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8")))
+        self.assertEqual(servers, {"mcpServers": {"local_video": {
+            "command": "python", "args": ["-B", "${PLUGIN_ROOT}/video_mcp.py"], "cwd": "${PLUGIN_ROOT}"}}})
+
+    def test_plugin_stdio_commands(self):
+        args = {"source": "fixture.mp4", "start_seconds": 1, "end_seconds": 2}
+        for manifest in ("mcp.json", ".mcp.json"):
+            with self.subTest(manifest=manifest):
+                cfg = json.loads((ROOT / manifest).read_text(encoding="utf-8"))["mcpServers"]["local_video"]
+                server = [cfg["command"], *(x.replace("${PLUGIN_ROOT}", str(ROOT)) for x in cfg["args"])]
+                cwd = cfg["cwd"].replace("${PLUGIN_ROOT}", str(ROOT))
+                query = request("read_segment", args)
+                missing = exchange([query], server=server, cwd=cwd)[0]["result"]
+                self.assertTrue(missing["isError"])
+                self.assertIn("LOCAL_VIDEO_ROOT", missing["content"][0]["text"])
+                result = exchange([query], server=server, cwd=cwd, root=self.root)[0]["result"]
+                self.assertFalse(result["isError"])
+                self.assertEqual(len(images(result["content"])), 1)
+                self.assertEqual(len(pcm(result["content"])), 32000)
+
+    def test_stdio_cursor_roundtrip(self):
+        args = {"source": "fixture.mp4", "start_seconds": 0, "end_seconds": 1, "fps": 4,
+                "width": 320, "modalities": ["frames"], "page_bytes": 3000}
+        with subprocess.Popen([*SERVER, "--root", str(self.root)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, encoding="utf-8") as proc:
+            try:
+                proc.stdin.write(json.dumps(request("read_segment", args)) + "\n")
+                proc.stdin.flush()
+                first = json.loads(proc.stdout.readline())["result"]
+                self.assertFalse(first["isError"])
+                page = summary(first["content"])
+                self.assertTrue(page["next_cursor"])
+                args.update(cursor=page["next_cursor"], page_bytes=32000)
+                data, _ = proc.communicate(json.dumps(request("read_segment", args, 2)) + "\n", timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        response = json.loads(data)["result"]
+        self.assertFalse(response["isError"])
+        rest = summary(response["content"])
+        self.assertEqual(rest["frames"][0]["sample_index"], page["next_sample_index"])
+        self.assertIsNone(rest["next_cursor"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

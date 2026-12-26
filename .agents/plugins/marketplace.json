@@ -1,0 +1,20 @@
+{
+  "name": "clipscope",
+  "interface": {
+    "displayName": "ClipScope MCP"
+  },
+  "plugins": [
+    {
+      "name": "clipscope-mcp",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.pem
+*.key
+
+# Local fixtures and media
+media/
+*.mp4
+*.m4v
+*.mov
+*.mkv
+*.webm
+*.avi
+*.wav
+*.pcm
+*.jpg
+*.jpeg
+*.png
+
+# Local runs and packaged copies
+*.jsonl
+*-stderr.txt
+*-run.json
+*.log
+*.zip

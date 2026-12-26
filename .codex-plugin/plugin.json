@@ -1,0 +1,11 @@
+{
+  "name": "clipscope-mcp",
+  "version": "0.2.0",
+  "description": "Inspect local videos with timestamped JPEG frames and paged WAV audio from an explicitly selected directory.",
+  "author": {
+    "name": "ClipScope MCP contributors"
+  },
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

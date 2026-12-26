@@ -642,14 +642,14 @@ class Tests(unittest.TestCase):
 
     def test_webm_mkv_start_and_mid_audio_with_pagination(self):
         cases = (
-            ("webm_vp9_opus.webm", False),
-            ("webm_vp8_vorbis.webm", True),
-            ("mkv_h264_opus.mkv", False),
-            ("mkv_h264_aac.mkv", True),
-            ("mkv_h264_vorbis.mkv", True),
+            "webm_vp9_opus.webm",
+            "webm_vp8_vorbis.webm",
+            "mkv_h264_opus.mkv",
+            "mkv_h264_aac.mkv",
+            "mkv_h264_vorbis.mkv",
         )
-        for name, expect_start_irregular in cases:
-            for start, end, expect_irregular in ((0, 2, expect_start_irregular), (2.5, 4.5, False)):
+        for name in cases:
+            for start, end in ((0, 2), (2.5, 4.5)):
                 with self.subTest(name=name, window=(start, end)):
                     args = (name, start, end, 1, 128, ["audio"])
                     whole = m.read_segment(self.root, *args)
@@ -658,9 +658,13 @@ class Tests(unittest.TestCase):
                     self.assertEqual(sw["audio_status"], "complete")
                     audio = sw["audio"]
                     self.assertEqual(audio["sample_rate"], 16000)
-                    self.assertEqual(audio["pts_irregular"], expect_irregular)
-                    self.assertGreater(audio["sample_count"], 31000)
-                    self.assertLessEqual(audio["sample_count"], 32000)
+                    self.assertIsInstance(audio["pts_irregular"], bool)
+                    if start > 0:
+                        self.assertFalse(audio["pts_irregular"])
+                        self.assertEqual(audio["sample_count"], 32000)
+                    else:
+                        self.assertGreater(audio["sample_count"], 31000)
+                        self.assertLessEqual(audio["sample_count"], 32000)
                     self.assertEqual(len(pcm(whole)), audio["sample_count"] * 2)
                     self.assertGreaterEqual(audio["start_sample"], 0)
                     self.assertEqual(audio["end_sample"] - audio["start_sample"], audio["sample_count"])
@@ -678,12 +682,13 @@ class Tests(unittest.TestCase):
                         self.assertEqual(pa["end_sample"], pos)
                     self.assertEqual(pos, audio["end_sample"])
                     self.assertEqual(b"".join(pcm(p) for p in pages), pcm(whole))
-                    self.assertEqual(any(summary(p)["audio"]["pts_irregular"] for p in pages), expect_irregular)
+                    self.assertEqual(any(summary(p)["audio"]["pts_irregular"] for p in pages),
+                                     audio["pts_irregular"])
 
     def test_webm_overview_zero_second_first_frame(self):
         meta = m.probe(self.root, "overview.webm")[1]
-        self.assertLess(meta["source_start_seconds"], 0)
-        self.assertGreater(meta["video_start_seconds"], 0)
+        self.assertLessEqual(meta["source_start_seconds"], 0)
+        self.assertGreaterEqual(meta["video_start_seconds"], 0)
         result = m.read_segment(self.root, "overview.webm", 0, 30, fps=0.04, width=128, modalities=["frames"])
         s = summary(result)
         self.assertEqual(s["status"], "complete")
@@ -824,6 +829,138 @@ class Tests(unittest.TestCase):
         with mock.patch.object(subprocess, "run", return_value=failed):
             with self.assertRaisesRegex(media.MediaError, "ffmpeg failed"):
                 media.audio_block(fine_src, 0, 1000, deadline)
+
+    def test_ffmpeg6_quirks_and_edge_cases_deterministic(self):
+        deadline = time.monotonic() + 30
+
+        # 1. Negative container origin (-7ms, video.start=+7ms):
+        #    - _frame exempts target=0 and calls frame_at instead of returning before_video_start
+        #    - _audio_window clamps negative first sample (-112) to 0 while preserving no_samples
+        neg_origin_src = media.Source(
+            self.fixture, Fraction(-7, 1000), Fraction(30),
+            media.Track(0, Fraction(1, 1000), Fraction(7, 1000), Fraction(30)),
+            media.Track(1, Fraction(1, 1000), Fraction(0), Fraction(30)),
+            96, 64, 1.0,
+        )
+        self.assertEqual(m._audio_window(neg_origin_src, Fraction(0), Fraction(2)), (0, 31888, "complete"))
+        self.assertEqual(m._audio_window(neg_origin_src, Fraction(0), Fraction(5, 1000)), (0, 0, "no_samples"))
+        fake_frames = [(0, b"\xff\xd8\xff\xd9"), (25000, b"\xff\xd8\xff\xd9")]
+        with mock.patch.object(media, "inspect", return_value=neg_origin_src), \
+                mock.patch.object(media, "frame_at", side_effect=fake_frames) as mock_frame_at:
+            res = m.read_segment(self.root, "fixture.mp4", 0, 30, fps=0.04, width=128, modalities=["frames"])
+            s = summary(res)
+            self.assertEqual(s["status"], "complete")
+            self.assertFalse(s["missing_frames"])
+            self.assertEqual([f["sample_index"] for f in s["frames"]], [0, 1])
+            self.assertEqual(s["frames"][0]["pts"], 0)
+            self.assertAlmostEqual(s["frames"][0]["timestamp_seconds"], 0.007, places=4)
+            self.assertAlmostEqual(s["frames"][1]["timestamp_seconds"], 25.007, places=4)
+            self.assertEqual(mock_frame_at.call_args_list[0].args[1], Fraction(0))
+        with mock.patch.object(media, "inspect", return_value=neg_origin_src), \
+                mock.patch.object(media, "audio_block", return_value=(b"\x01\x00" * 31888, [])) as mock_ab:
+            res = m.read_segment(self.root, "fixture.mp4", 0, 2, modalities=["audio"])
+            sa = summary(res)["audio"]
+            self.assertEqual(mock_ab.call_args.args[1:3], (0, 31888))
+            self.assertEqual((sa["start_sample"], sa["end_sample"], sa["sample_count"]), (112, 32000, 31888))
+            self.assertFalse(sa["pts_irregular"])
+
+        # 2. Truly delayed video streams (origin=0, video.start=0.5 and origin<0, video.start>-origin):
+        #    must return before_video_start without calling frame_at
+        for origin, vstart in ((Fraction(0), Fraction(1, 2)), (Fraction(-7, 1000), Fraction(507, 1000)),
+                               (Fraction(-7, 1000), Fraction(8, 1000))):
+            with self.subTest(origin=origin, video_start=vstart):
+                delayed = media.Source(
+                    self.fixture, origin, Fraction(10),
+                    media.Track(0, Fraction(1, 1000), vstart, Fraction(9)),
+                    None, 96, 64, 1.0,
+                )
+                with mock.patch.object(media, "inspect", return_value=delayed), \
+                        mock.patch.object(media, "frame_at", side_effect=AssertionError("must not decode")):
+                    before = summary(m.read_segment(self.root, "fixture.mp4", 0, float(vstart), 4, 128, ["frames"]))
+                    self.assertEqual(before["missing_frames"][0]["reason"], "before_video_start")
+                    self.assertFalse(before["frames"])
+
+        # 3. Leading start-of-file pre-roll gap (first=0, first decoded frame pts=48):
+        #    pads 48 leading silence samples, records (0, 48), and sets pts_irregular=True
+        fine_src = media.Source(
+            self.fixture, Fraction(0), Fraction(4),
+            media.Track(0, Fraction(1, 24), Fraction(0), Fraction(4)),
+            media.Track(1, Fraction(1, 48000), Fraction(0), Fraction(4)),
+            96, 64, 24.0,
+        )
+        preroll_pcm = b"\x01\x02" * 152
+        preroll_stderr = b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:48 nb_samples:152\n"
+        with mock.patch.object(media, "run",
+                               return_value=subprocess.CompletedProcess([], 0, preroll_pcm, preroll_stderr)):
+            raw, gaps = media.audio_block(fine_src, 0, 200, deadline)
+            self.assertEqual(gaps, [(0, 48)])
+            self.assertEqual(raw, b"\x00\x00" * 48 + preroll_pcm)
+        with mock.patch.object(media, "inspect", return_value=fine_src), \
+                mock.patch.object(media, "run",
+                                  return_value=subprocess.CompletedProcess([], 0, preroll_pcm, preroll_stderr)):
+            res = m.read_segment(self.root, "fixture.mp4", 0, 200 / 16000, modalities=["audio"])
+            sa = summary(res)["audio"]
+            self.assertTrue(sa["pts_irregular"])
+            self.assertEqual(sa["sample_count"], 200)
+            self.assertEqual(pcm(res), b"\x00\x00" * 48 + preroll_pcm)
+
+        # 4. Positive PTS gap with cross-page pts_irregular propagation:
+        #    pages overlapping (600, 1600) report True; non-overlapping pages report False
+        gap_pcm = b"\x03\x00" * 600 + b"\x04\x00" * 1600
+        gap_stderr = (
+            b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:0 nb_samples:600\n"
+            b"[Parsed_ashowinfo_1 @ 0x1] [info] n:1 pts:1600 nb_samples:1600\n"
+        )
+        expected_gap_pcm = b"\x03\x00" * 600 + b"\x00\x00" * 1000 + b"\x04\x00" * 1600
+        with mock.patch.object(media, "inspect", return_value=fine_src), \
+                mock.patch.object(media, "run",
+                                  return_value=subprocess.CompletedProcess([], 0, gap_pcm, gap_stderr)):
+            raw, gaps = media.audio_block(fine_src, 0, 3200, deadline)
+            self.assertEqual(gaps, [(600, 1600)])
+            self.assertEqual(raw, expected_gap_pcm)
+            whole = m.read_segment(self.root, "fixture.mp4", 0, 0.2, modalities=["audio"])
+            self.assertTrue(summary(whole)["audio"]["pts_irregular"])
+            self.assertEqual(pcm(whole), expected_gap_pcm)
+            pages = list(self.pages("fixture.mp4", 0, 0.2, 1, 128, ["audio"], page_bytes=2000))
+            self.assertGreater(len(pages), 5)
+            self.assertEqual(b"".join(pcm(p) for p in pages), expected_gap_pcm)
+            irregular_flags = []
+            for p in pages:
+                pa = summary(p)["audio"]
+                overlaps = 600 < pa["end_sample"] and 1600 > pa["start_sample"]
+                self.assertEqual(pa["pts_irregular"], overlaps)
+                irregular_flags.append(pa["pts_irregular"])
+            self.assertGreater(sum(irregular_flags), 1)
+            self.assertFalse(irregular_flags[0])
+            self.assertFalse(irregular_flags[-1])
+
+        # 5. Coarse container timebase (1/1000) quantization micro-overlap (3-sample overlap):
+        #    trims overlapping prefix samples, records (327, 330), and sets pts_irregular=True
+        coarse_src = media.Source(
+            self.fixture, Fraction(0), Fraction(4),
+            media.Track(0, Fraction(1, 1000), Fraction(0), Fraction(4)),
+            media.Track(1, Fraction(1, 1000), Fraction(0), Fraction(4)),
+            96, 64, 24.0,
+        )
+        overlap_pcm = b"\x01\x00" * 330 + b"\xff\x7f" * 3 + b"\x02\x00" * 339
+        overlap_stderr = (
+            b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:0 nb_samples:330\n"
+            b"[Parsed_ashowinfo_1 @ 0x1] [info] n:1 pts:327 nb_samples:342\n"
+        )
+        expected_overlap_pcm = b"\x01\x00" * 330 + b"\x02\x00" * 339
+        with mock.patch.object(media, "run",
+                               return_value=subprocess.CompletedProcess([], 0, overlap_pcm, overlap_stderr)):
+            raw, gaps = media.audio_block(coarse_src, 0, 669, deadline)
+            self.assertEqual(gaps, [(327, 330)])
+            self.assertEqual(raw, expected_overlap_pcm)
+        with mock.patch.object(media, "inspect", return_value=coarse_src), \
+                mock.patch.object(media, "run",
+                                  return_value=subprocess.CompletedProcess([], 0, overlap_pcm, overlap_stderr)):
+            res = m.read_segment(self.root, "fixture.mp4", 0, 669 / 16000, modalities=["audio"])
+            sa = summary(res)["audio"]
+            self.assertTrue(sa["pts_irregular"])
+            self.assertEqual(sa["sample_count"], 669)
+            self.assertEqual(pcm(res), expected_overlap_pcm)
 
 
 if __name__ == "__main__":

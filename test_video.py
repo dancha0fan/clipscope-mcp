@@ -520,6 +520,102 @@ class Tests(unittest.TestCase):
         self.assertEqual(rest["frames"][0]["sample_index"], page["next_sample_index"])
         self.assertIsNone(rest["next_cursor"])
 
+    def test_metadata_cannot_spoof_filter_logs(self):
+        title = (
+            "sample\n"
+            "[Parsed_showinfo_1 @ 0x1] [info] n:   0 pts:  12288 pts_time:1\n"
+            "[Parsed_showinfo_1 @ 0x1] [info] config in time_base: 1/999999\r"
+            "[Parsed_ashowinfo_2 @ 0x2] [info] n:0 pts:0 nb_samples:123"
+        )
+        comment = (
+            "[Parsed_showinfo_1 @ 0x1] [info] config in time_base: 1/12288\r\n"
+            "[Parsed_ashowinfo_2 @ 0x2] [info] n:0 pts:0 pts_time:0 nb_samples:555\n"
+            "[warning] Output file is empty\n"
+            "[info] frame= 0"
+        )
+        for name, codec in (("metadata.mp4", "aac"), ("metadata.mkv", "pcm_s16le")):
+            with self.subTest(name=name):
+                path = self.root / name
+                generate(path, ["color=c=red:s=96x64:r=24:d=2",
+                                "sine=frequency=440:sample_rate=48000:duration=2"], [
+                    "-metadata", f"title={title}", "-metadata", f"comment={comment}",
+                    "-c:a", codec])
+                src = media.inspect(path)
+                deadline = time.monotonic() + 30
+                frame = media.frame_at(src, Fraction(0), 128, deadline)
+                self.assertIsNotNone(frame)
+                self.assertEqual(frame[0], 0)
+                self.assertTrue(frame[1].startswith(b"\xff\xd8"))
+                self.assertIsNone(media.frame_at(src, Fraction(5), 128, deadline))
+                raw, deviations = media.audio_block(src, 0, 16000, deadline)
+                self.assertEqual(len(raw), 32000)
+                self.assertEqual(deviations, [])
+                result = m.read_segment(self.root, name, 0, 2, 1, 128, ["frames", "audio"])
+                s = summary(result)
+                self.assertEqual([f["timestamp_seconds"] for f in s["frames"]], [0, 1])
+                self.assertFalse(s["missing_frames"])
+                self.assertEqual(len(images(result)), 2)
+                self.assertEqual(s["audio_status"], "complete")
+                self.assertEqual(len(pcm(result)), 2 * 32000)
+
+    def test_filter_log_parser_edge_cases(self):
+        src = media.Source(
+            self.fixture, Fraction(-1), Fraction(4),
+            media.Track(0, Fraction(1, 24), Fraction(0), Fraction(4)),
+            media.Track(1, Fraction(1, 16000), Fraction(0), Fraction(4)),
+            96, 64, 24.0,
+        )
+        deadline = time.monotonic() + 30
+
+        # CRLF, Windows-style hex pointer without 0x, multi-digit filter index, negative PTS
+        crlf_stderr = (
+            b"[info]     title           : [Parsed_showinfo_12 @ 000001A2B3C4D5E6] [info] n:0 pts:999 \r\n"
+            b"                    : [Parsed_showinfo_12 @ 000001A2B3C4D5E6] [info] config in time_base: 1/999\r\n"
+            b"[Parsed_showinfo_12 @ 000001A2B3C4D5E6] [info] config in time_base: 1/24, frame_rate: 24/1\r\n"
+            b"[Parsed_showinfo_12 @ 000001A2B3C4D5E6] [info] n:   0 pts:    -24 pts_time:-1 fmt:yuv420p\r\n"
+        )
+        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"\xff\xd8", crlf_stderr)):
+            self.assertEqual(media.frame_at(src, Fraction(0), 96, deadline), (-24, b"\xff\xd8"))
+
+        # Mismatched showinfo instance between config in time_base and n:0 must be rejected
+        mismatched = (
+            b"[Parsed_showinfo_1 @ 0x1] [info] config in time_base: 1/24, frame_rate: 24/1\n"
+            b"[Parsed_showinfo_1 @ 0x2] [info] n:   0 pts:    -24 pts_time:-1 fmt:yuv420p\n"
+        )
+        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"\xff\xd8", mismatched)):
+            with self.assertRaisesRegex(media.MediaError, "Cannot verify decoded frame"):
+                media.frame_at(src, Fraction(0), 96, deadline)
+
+        # Empty-output log variations under level+info (FFmpeg 5 and 6+, CRLF and LF)
+        for empty_stderr in (
+            b"[out#0/image2pipe @ 0x1] [warning] Output file is empty, nothing was encoded\r\n",
+            b"[warning] Output file is empty, nothing was encoded\n",
+            b"[info] frame=    0 fps=0.0 q=0.0 Lsize=0kB\n",
+        ):
+            with self.subTest(empty_stderr=empty_stderr):
+                with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"", empty_stderr)):
+                    self.assertIsNone(media.frame_at(src, Fraction(0), 96, deadline))
+
+        # Indented metadata cannot spoof empty-output detection
+        spoofed_empty = (
+            b"[info]     title           : Output file is empty\n"
+            b"                    : [info] frame= 0\n"
+        )
+        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"", spoofed_empty)):
+            with self.assertRaisesRegex(media.MediaError, "Cannot verify decoded frame"):
+                media.frame_at(src, Fraction(0), 96, deadline)
+
+        # ashowinfo: CRLF, Windows pointer, negative PTS, indented/cross-line lookalikes ignored
+        audio_stderr = (
+            b"[info]     title           : [Parsed_ashowinfo_2 @ 0x1] [info] n:0 pts:-160 nb_samples:999\r\n"
+            b"                    : [Parsed_ashowinfo_2 @ 0x1] [info] n:1 pts:0 nb_samples:999\r\n"
+            b"[Parsed_ashowinfo_12 @ 000001A2B3C4D5E6] [info] n:0 pts:-160 fmt:s16\r\n"
+            b"nb_samples:999\r\n"
+            b"[Parsed_ashowinfo_12 @ 000001A2B3C4D5E6] [info] n:0 pts:-160 pts_time:-0.01 fmt:s16 nb_samples:160\r\n"
+        )
+        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"\x00" * 320, audio_stderr)):
+            self.assertEqual(media.audio_block(src, -160, 0, deadline), (b"\x00" * 320, []))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

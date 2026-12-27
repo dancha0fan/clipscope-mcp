@@ -137,10 +137,42 @@ class Source:
         return result
 
 
+def _parse_angle(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        angle = float(value)
+    except (TypeError, ValueError):
+        return None
+    return angle if math.isfinite(angle) else None
+
+
+def _rotation(stream):
+    side_data = stream.get("side_data_list")
+    if isinstance(side_data, list):
+        for entry in side_data:
+            if isinstance(entry, dict) and "rotation" in entry:
+                angle = _parse_angle(entry["rotation"])
+                if angle is not None:
+                    return angle
+    tags = stream.get("tags")
+    if isinstance(tags, dict):
+        return _parse_angle(tags.get("rotate"))
+    return None
+
+
+def _swaps_dimensions(angle):
+    if angle is None:
+        return False
+    nearest = round(angle)
+    return abs(angle - nearest) < 1e-6 and nearest % 180 == 90
+
+
 def inspect(path, deadline=None):
     fields = ("format=duration,start_time:"
               "stream=index,codec_type,width,height,avg_frame_rate,time_base,"
-              "start_time,start_pts,duration,duration_ts:stream_disposition=attached_pic")
+              "start_time,start_pts,duration,duration_ts:stream_disposition=attached_pic:"
+              "stream_side_data=rotation:stream_tags=rotate")
     p = run(["ffprobe", "-v", "error", *INPUT_OPTIONS, "-show_entries", fields,
              "-of", "json", str(path)], deadline)
     info = json.loads(p.stdout)
@@ -155,9 +187,12 @@ def inspect(path, deadline=None):
     if not duration or duration <= 0:
         raise MediaError("Unknown video duration")
     origin = _fraction(fmt.get("start_time")) or Fraction(0)
+    width, height = video["width"], video["height"]
+    if _swaps_dimensions(_rotation(video)):
+        width, height = height, width
     return Source(path, origin, duration, _track(video, origin),
                   _track(audio, origin) if audio else None,
-                  video["width"], video["height"], float(_fraction(video.get("avg_frame_rate")) or 0))
+                  width, height, float(_fraction(video.get("avg_frame_rate")) or 0))
 
 
 def _input(src, track, seek):

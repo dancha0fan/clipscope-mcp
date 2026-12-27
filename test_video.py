@@ -7,6 +7,7 @@ import json
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -95,6 +96,27 @@ def summary(content):
 
 def images(content):
     return [base64.b64decode(x["data"], validate=True) for x in content if x["type"] == "image"]
+
+
+def jpeg_dimensions(data):
+    if not data.startswith(b"\xff\xd8"):
+        raise AssertionError("Not a JPEG image")
+    i = 2
+    while i < len(data):
+        while i < len(data) and data[i] == 0xFF:
+            i += 1
+        if i >= len(data):
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            _, _, height, width = struct.unpack(">HBHH", data[i:i + 7])
+            return width, height
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            continue
+        length = struct.unpack(">H", data[i:i + 2])[0]
+        i += length
+    raise AssertionError("JPEG SOF marker not found")
 
 
 def pcm(content):
@@ -997,6 +1019,99 @@ class Tests(unittest.TestCase):
             self.assertTrue(sa["pts_irregular"])
             self.assertEqual(sa["sample_count"], 669)
             self.assertEqual(pcm(res), expected_overlap_pcm)
+
+    def test_rotated_video_metadata_and_frames(self):
+        base = self.root / "rotate_base.mp4"
+        generate(base, ["color=c=red:s=640x360:r=24:d=2"])
+        expected_keys = set(m.probe(self.root, "fixture.mp4")[1].keys())
+
+        cases = (
+            ("non_rotated.mp4", None, 640, 360, False),
+            ("rot_90.mp4", "90", 360, 640, True),
+            ("rot_270.mp4", "270", 360, 640, True),
+            ("rot_neg90.mp4", "-90", 360, 640, True),
+            ("rot_180.mp4", "180", 640, 360, False),
+        )
+        for name, angle, exp_w, exp_h, portrait in cases:
+            with self.subTest(name=name, angle=angle):
+                sample = self.root / name
+                if angle is None:
+                    sample.write_bytes(base.read_bytes())
+                else:
+                    command([*FFMPEG, "-display_rotation:v:0", angle, "-i", str(base),
+                             "-c", "copy", str(sample)])
+                _, meta = m.probe(self.root, name)
+                self.assertEqual(set(meta.keys()), expected_keys)
+                self.assertEqual((meta["width"], meta["height"]), (exp_w, exp_h))
+                if portrait:
+                    self.assertGreater(meta["height"], meta["width"])
+                else:
+                    self.assertGreater(meta["width"], meta["height"])
+
+                seg = m.read_segment(self.root, name, 0, 1, fps=1, width=320, modalities=["frames"])
+                imgs = images(seg)
+                self.assertEqual(len(imgs), 1)
+                jw, jh = jpeg_dimensions(imgs[0])
+                self.assertEqual(jw, 320)
+                if portrait:
+                    self.assertGreater(jh, jw)
+                else:
+                    self.assertGreater(jw, jh)
+                self.assertAlmostEqual(jw / jh, meta["width"] / meta["height"], delta=0.02)
+
+    def test_rotation_metadata_parsing_edge_cases(self):
+        def probe_with(stream_extra):
+            payload = {
+                "format": {"duration": "2.0", "start_time": "0.0"},
+                "streams": [{
+                    "index": 0, "codec_type": "video", "width": 640, "height": 360,
+                    "avg_frame_rate": "24/1", "time_base": "1/12288",
+                    "start_time": "0.0", "start_pts": 0, "duration": "2.0", "duration_ts": 24576,
+                    **stream_extra,
+                }],
+            }
+            proc = subprocess.CompletedProcess([], 0, json.dumps(payload).encode(), b"")
+            with mock.patch.object(media, "run", return_value=proc):
+                return media.inspect(self.fixture)
+
+        # Legacy tags.rotate fallback when side_data_list is absent or has no rotation
+        for extra, expected in (
+            ({"tags": {"rotate": "90"}}, (360, 640)),
+            ({"tags": {"rotate": "270"}}, (360, 640)),
+            ({"tags": {"rotate": "-90"}}, (360, 640)),
+            ({"tags": {"rotate": "-270"}}, (360, 640)),
+            ({"tags": {"rotate": "180"}}, (640, 360)),
+            ({"tags": {"rotate": "-180"}}, (640, 360)),
+            ({"tags": {"rotate": "0"}}, (640, 360)),
+            ({"side_data_list": [{"side_data_type": "Mastering display metadata"}],
+              "tags": {"rotate": "90"}}, (360, 640)),
+            # side_data_list takes precedence over tags.rotate
+            ({"side_data_list": [{"rotation": 0}], "tags": {"rotate": "90"}}, (640, 360)),
+            ({"side_data_list": [{"rotation": -90}], "tags": {"rotate": "180"}}, (360, 640)),
+            # Numeric and string representations in side_data_list
+            ({"side_data_list": [{"rotation": 90}]}, (360, 640)),
+            ({"side_data_list": [{"rotation": -270.0}]}, (360, 640)),
+            ({"side_data_list": [{"rotation": "90"}]}, (360, 640)),
+            ({"side_data_list": [{"rotation": "-90.0"}]}, (360, 640)),
+            ({"side_data_list": [{"rotation": 180}]}, (640, 360)),
+            ({"side_data_list": [{"rotation": -180}]}, (640, 360)),
+            # Missing, invalid, non-numeric, or non-90-multiple values safely fall back to raw dimensions
+            ({}, (640, 360)),
+            ({"side_data_list": []}, (640, 360)),
+            ({"side_data_list": [{"rotation": "not-a-number"}]}, (640, 360)),
+            ({"side_data_list": [{"rotation": ""}]}, (640, 360)),
+            ({"side_data_list": [{"rotation": None}]}, (640, 360)),
+            ({"side_data_list": [{"rotation": True}]}, (640, 360)),
+            ({"side_data_list": [{"rotation": "NaN"}]}, (640, 360)),
+            ({"side_data_list": [{"rotation": "inf"}]}, (640, 360)),
+            ({"side_data_list": [{"rotation": 45}]}, (640, 360)),
+            ({"side_data_list": [{"rotation": 90.5}]}, (640, 360)),
+            ({"tags": {"rotate": "invalid"}}, (640, 360)),
+            ({"tags": {"rotate": "45"}}, (640, 360)),
+        ):
+            with self.subTest(extra=extra):
+                src = probe_with(extra)
+                self.assertEqual((src.width, src.height), expected)
 
 
 if __name__ == "__main__":

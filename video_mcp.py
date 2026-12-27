@@ -24,6 +24,8 @@ PAGE_SECONDS = 10
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_PAGE_SECONDS = 120
 MAX_WIDTH = 960
+DENSE_MIN_RATE = Fraction(1, 2)
+DENSE_MIN_TARGETS = 3
 _CURSOR_KEY = secrets.token_bytes(32)
 
 
@@ -185,9 +187,7 @@ class Page:
         size = len(compact({"content": [summary], "isError": False}))
         return self.limit - size - self.block_bytes - 192
 
-    def _add_frame(self):
-        record, jpeg = _frame(self.src, self.start, self.end, self.rate, self.index,
-                              self.count, self.width, self.deadline)
+    def _commit_frame(self, record, jpeg):
         records, blocks = self.missing, []
         if jpeg is not None:
             records = self.frames
@@ -203,6 +203,69 @@ class Page:
             return False
         self.block_bytes += cost
         self.blocks.extend(blocks)
+        return True
+
+    def _add_frame(self):
+        record, jpeg = _frame(self.src, self.start, self.end, self.rate, self.index,
+                              self.count, self.width, self.deadline)
+        return self._commit_frame(record, jpeg)
+
+    def _should_stream(self):
+        if self.rate < DENSE_MIN_RATE or self.count - self.index < DENSE_MIN_TARGETS:
+            return False
+        target = self.start + self.index / self.rate
+        video = self.src.video
+        if (video.start is not None and target < video.start
+                and not (self.src.origin < 0 and video.start <= -self.src.origin)):
+            return False
+        if video.end is not None:
+            if target >= video.end:
+                return False
+            in_stream_stop = min(self.count, math.ceil((video.end - self.start) * self.rate))
+            if in_stream_stop - self.index < DENSE_MIN_TARGETS:
+                return False
+        return True
+
+    def _add_frames_stream(self):
+        video = self.src.video
+        base = video.time_base
+        with media.stream_frames(self.src, self.start, self.end, self.rate,
+                                 self.index, self.count, self.width, self.deadline) as stream:
+            for pts, jpeg in stream:
+                target = self.start + self.index / self.rate
+                tick = math.ceil((self.src.origin + target) / base)
+                if pts < tick:
+                    continue
+                actual = pts * base - self.src.origin
+                if actual < self.end:
+                    stop = min(self.count, math.floor((actual - self.start) * self.rate) + 1)
+                    record = {
+                        "sample_index": self.index, "sample_end_index": stop,
+                        "requested_seconds": float(target), "timestamp_seconds": float(actual),
+                        "pts": pts, "time_base": str(base), "bytes": len(jpeg),
+                    }
+                    if not self._commit_frame(record, jpeg):
+                        return False
+                else:
+                    record = {
+                        "sample_index": self.index, "sample_end_index": self.count,
+                        "target_seconds": float(target), "reason": "outside_window",
+                    }
+                    return self._commit_frame(record, None)
+                if self.index >= self.count:
+                    return True
+                next_target = self.start + self.index / self.rate
+                if video.end is not None and next_target >= video.end:
+                    return True
+        if self.index < self.count:
+            target = self.start + self.index / self.rate
+            if video.end is not None and target >= video.end:
+                return True
+            record = {
+                "sample_index": self.index, "sample_end_index": self.count,
+                "target_seconds": float(target), "reason": "no_later_frame",
+            }
+            return self._commit_frame(record, None)
         return True
 
     def _audio_info(self, n):
@@ -249,7 +312,10 @@ class Page:
         reason, error = "byte_budget", None
         try:
             while self.index < self.count:
-                if not self._add_frame():
+                if self._should_stream():
+                    if not self._add_frames_stream():
+                        break
+                elif not self._add_frame():
                     break
             if self.index == self.count and self.pos < self.audio_stop:
                 self._add_audio()

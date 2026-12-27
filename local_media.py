@@ -2,9 +2,12 @@
 
 import json
 import math
+import queue
 import re
 import subprocess
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -14,6 +17,19 @@ INPUT_OPTIONS = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matros
 TIMEOUT = 30
 SAMPLE_RATE = 16000
 BLOCK_SAMPLES = 8 * SAMPLE_RATE
+
+_SHOWINFO_CONFIG_RE = re.compile(
+    rb"^(\[Parsed_showinfo_\d+ @ [^\r\n\]]+\])[ \t]+\[info\][ \t]+config in time_base:[ \t]*(\d+/\d+)\b"
+)
+_SHOWINFO_FRAME_RE = re.compile(
+    rb"^(\[Parsed_showinfo_\d+ @ [^\r\n\]]+\])[ \t]+\[info\][ \t]+n:[ \t]*(\d+)[ \t]+pts:[ \t]*(-?\d+)[ \t]"
+)
+_EMPTY_OUTPUT_RE = re.compile(
+    rb"^(?:\[[^\r\n\]]+\][ \t]+)?\[(?:info|warning)\][ \t]+(?:frame=[ \t]*0\b|Output file is empty)"
+)
+_ERROR_LINE_RE = re.compile(
+    rb"^(?:\[[^\r\n\]]+\][ \t]+)?\[(?:error|fatal)\][ \t]+"
+)
 
 
 class MediaError(ValueError):
@@ -214,6 +230,330 @@ def frame_at(src, target, width, deadline):
     if pts < tick:
         raise MediaError("Decoded frame precedes the requested timestamp")
     return pts, p.stdout
+
+
+class _JpegStreamParser:
+    """Incremental JPEG boundary parser for FFmpeg image2pipe MJPEG output."""
+
+    def __init__(self):
+        self._buf = bytearray()
+        self._pos = 0
+        self._started = False
+        self._in_scan = False
+
+    def feed(self, chunk):
+        if chunk:
+            self._buf.extend(chunk)
+        frames = []
+        buf = self._buf
+        while True:
+            if not self._started:
+                if len(buf) < 2:
+                    break
+                if buf[0] != 0xFF or buf[1] != 0xD8:
+                    raise MediaError("Cannot verify decoded frame and source PTS")
+                self._started = True
+                self._pos = 2
+                self._in_scan = False
+
+            if self._in_scan:
+                pos = self._pos
+                n = len(buf)
+                while True:
+                    idx = buf.find(b"\xff", pos)
+                    if idx == -1:
+                        self._pos = n
+                        return frames
+                    if idx + 1 >= n:
+                        self._pos = idx
+                        return frames
+                    nxt = buf[idx + 1]
+                    if nxt == 0x00 or 0xD0 <= nxt <= 0xD7:
+                        pos = idx + 2
+                    elif nxt == 0xFF:
+                        pos = idx + 1
+                    else:
+                        self._in_scan = False
+                        self._pos = idx + 1
+                        break
+
+            pos = self._pos
+            n = len(buf)
+            while pos < n and buf[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                self._pos = pos
+                break
+            marker = buf[pos]
+            pos += 1
+            if marker == 0xD9:
+                frames.append(bytes(buf[:pos]))
+                del buf[:pos]
+                self._pos = 0
+                self._started = False
+                self._in_scan = False
+                continue
+            if marker == 0x00 or marker == 0xD8:
+                raise MediaError("Cannot verify decoded frame and source PTS")
+            if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+                self._pos = pos
+                continue
+            if pos + 2 > n:
+                self._pos = pos - 1
+                break
+            seg_len = (buf[pos] << 8) | buf[pos + 1]
+            if seg_len < 2:
+                raise MediaError("Cannot verify decoded frame and source PTS")
+            if pos + seg_len > n:
+                self._pos = pos - 1
+                break
+            pos += seg_len
+            self._pos = pos
+            if marker == 0xDA:
+                self._in_scan = True
+        return frames
+
+    def finish(self):
+        if self._buf:
+            raise MediaError("Cannot verify decoded frame and source PTS")
+
+
+def _select_expr(src, start, end, rate, first_index, count, first_tick):
+    """Conservative FFmpeg select expression that preserves source PTS and never drops a target."""
+    remaining = count - first_index
+    if rate > 15 or remaining > 100_000:
+        return None
+    base = src.video.time_base
+    scale_fac = float(base * rate)
+    offset = float((first_tick * base - src.origin - start) * rate - first_index)
+    if not (math.isfinite(scale_fac) and math.isfinite(offset) and scale_fac > 0):
+        return None
+    x = f"((pts-({first_tick}))*{scale_fac:.17g}+{offset:.17g})"
+    return (
+        f"select='if(isnan(prev_selected_pts),"
+        f"st(0,floor({x}-1e-6))*0+1,"
+        f"if(gt(floor({x}+1e-6),ld(0)),"
+        f"st(0,floor({x}-1e-6))*0+1,0))'"
+    )
+
+
+def _put_with_stop(q, item, stop_event):
+    while not stop_event.is_set():
+        try:
+            q.put(item, timeout=0.05)
+            return
+        except queue.Full:
+            continue
+
+
+def _drain_queue(q):
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            return
+
+
+def _terminate_proc(proc):
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+
+@contextmanager
+def stream_frames(src, start, end, rate, first_index, count, width, deadline):
+    """Stream decoded (pts, jpeg) frames from a single FFmpeg process for dense intervals."""
+    now = time.monotonic()
+    proc_deadline = now + TIMEOUT
+    effective_deadline = proc_deadline if deadline is None else min(proc_deadline, deadline)
+    if effective_deadline - now <= 0:
+        if deadline is not None and deadline <= proc_deadline:
+            raise PageTimeout("Page time budget exhausted. Increase page_seconds.")
+        raise MediaError(f"ffmpeg timed out after {TIMEOUT} seconds")
+
+    base = src.video.time_base
+    first_target = start + first_index / rate
+    first_tick = math.ceil((src.origin + first_target) / base)
+    select = _select_expr(src, start, end, rate, first_index, count, first_tick)
+    filters = [f"trim=start_pts={first_tick}"]
+    if select is not None:
+        filters.append(select)
+    filters.extend(["showinfo=checksum=0", f"scale={width}:-2", "format=yuvj420p"])
+    vf = ",".join(filters)
+    args = [
+        *_input(src, src.video, first_target), "-an", "-vf", vf,
+        "-fps_mode", "passthrough", "-threads:v", "1", "-c:v", "mjpeg",
+        "-q:v", "3", "-f", "image2pipe", "pipe:1",
+    ]
+    try:
+        proc = subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise MediaError(f"Cannot run {args[0]}. Check installation and PATH.") from exc
+
+    stop_event = threading.Event()
+    stdout_q = queue.Queue(maxsize=8)
+    stderr_q = queue.Queue()
+
+    def _read_stdout():
+        parser = _JpegStreamParser()
+        try:
+            while not stop_event.is_set():
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                for frame in parser.feed(chunk):
+                    _put_with_stop(stdout_q, ("jpeg", frame), stop_event)
+                    if stop_event.is_set():
+                        return
+            if not stop_event.is_set():
+                parser.finish()
+                _put_with_stop(stdout_q, ("eof", None), stop_event)
+        except MediaError as exc:
+            _put_with_stop(stdout_q, ("error", exc), stop_event)
+        except OSError:
+            if not stop_event.is_set():
+                _put_with_stop(stdout_q, ("eof", None), stop_event)
+
+    def _read_stderr():
+        time_bases = {}
+        active_instance = None
+        expected_n = 0
+        saw_empty = False
+        saw_error = False
+        try:
+            for raw_line in proc.stderr:
+                if stop_event.is_set():
+                    return
+                cfg = _SHOWINFO_CONFIG_RE.match(raw_line)
+                if cfg:
+                    tb = _fraction(cfg[2].decode("ascii"))
+                    if tb is not None:
+                        time_bases[cfg[1]] = tb
+                    continue
+                frame_m = _SHOWINFO_FRAME_RE.match(raw_line)
+                if frame_m:
+                    inst = frame_m[1]
+                    n_val = int(frame_m[2])
+                    pts = int(frame_m[3])
+                    if active_instance is None:
+                        active_instance = inst
+                    if (inst != active_instance or time_bases.get(inst) != base
+                            or n_val != expected_n):
+                        stderr_q.put(("error", MediaError("Cannot verify decoded frame and source PTS")))
+                        return
+                    expected_n += 1
+                    stderr_q.put(("pts", pts))
+                    continue
+                if _EMPTY_OUTPUT_RE.match(raw_line):
+                    saw_empty = True
+                elif _ERROR_LINE_RE.match(raw_line):
+                    saw_error = True
+            stderr_q.put(("eof", (saw_empty, saw_error)))
+        except OSError:
+            if not stop_event.is_set():
+                stderr_q.put(("eof", (saw_empty, saw_error)))
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True)
+    t_err = threading.Thread(target=_read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    def _remaining():
+        rem = effective_deadline - time.monotonic()
+        if rem <= 0:
+            if deadline is not None and deadline <= proc_deadline:
+                raise PageTimeout("Page time budget exhausted. Increase page_seconds.")
+            raise MediaError(f"ffmpeg timed out after {TIMEOUT} seconds")
+        return rem
+
+    def _qget(q):
+        try:
+            return q.get(timeout=_remaining())
+        except queue.Empty:
+            if deadline is not None and deadline <= proc_deadline:
+                raise PageTimeout("Page time budget exhausted. Increase page_seconds.") from None
+            raise MediaError(f"ffmpeg timed out after {TIMEOUT} seconds") from None
+
+    def _wait_proc():
+        try:
+            return proc.wait(timeout=_remaining())
+        except subprocess.TimeoutExpired as exc:
+            if deadline is not None and deadline <= proc_deadline:
+                raise PageTimeout("Page time budget exhausted. Increase page_seconds.") from exc
+            raise MediaError(f"ffmpeg timed out after {TIMEOUT} seconds") from exc
+
+    def _generator():
+        yielded = 0
+        while True:
+            kind, payload = _qget(stdout_q)
+            if kind == "jpeg":
+                ekind, epayload = _qget(stderr_q)
+                if ekind == "error":
+                    raise epayload
+                if ekind == "eof":
+                    rc = _wait_proc()
+                    if rc:
+                        raise MediaError(f"ffmpeg failed (exit {rc})")
+                    raise MediaError("Cannot verify decoded frame and source PTS")
+                pts = epayload
+                if pts < first_tick:
+                    raise MediaError("Decoded frame precedes the requested timestamp")
+                yielded += 1
+                yield pts, payload
+            elif kind == "error":
+                rc = _wait_proc()
+                if rc:
+                    raise MediaError(f"ffmpeg failed (exit {rc})")
+                raise payload
+            else:
+                # Normal EOF on stdout
+                rc = _wait_proc()
+                if rc:
+                    raise MediaError(f"ffmpeg failed (exit {rc})")
+                ekind, epayload = _qget(stderr_q)
+                if ekind == "error":
+                    raise epayload
+                if ekind == "pts":
+                    raise MediaError("Cannot verify decoded frame and source PTS")
+                saw_empty, saw_error = epayload
+                if saw_error:
+                    raise MediaError("ffmpeg failed (exit 1)")
+                if yielded == 0 and not saw_empty:
+                    raise MediaError("Cannot verify decoded frame and source PTS")
+                return
+
+    gen = _generator()
+    try:
+        yield gen
+    finally:
+        stop_event.set()
+        gen.close()
+        _terminate_proc(proc)
+        _drain_queue(stdout_q)
+        _drain_queue(stderr_q)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
 
 
 def audio_block(src, first, stop, deadline):

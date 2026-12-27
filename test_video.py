@@ -1077,6 +1077,225 @@ class Tests(unittest.TestCase):
                 src = probe_with(extra)
                 self.assertEqual((src.width, src.height), expected)
 
+    @staticmethod
+    def _jpeg_dimensions(data):
+        assert data.startswith(b"\xff\xd8")
+        pos = 2
+        while pos < len(data):
+            while pos < len(data) and data[pos] == 0xFF:
+                pos += 1
+            marker = data[pos]
+            pos += 1
+            if marker in (0xD9, 0xDA):
+                break
+            if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+                continue
+            seg_len = (data[pos] << 8) | data[pos + 1]
+            if marker in (0xC0, 0xC1, 0xC2):
+                height = (data[pos + 3] << 8) | data[pos + 4]
+                width = (data[pos + 5] << 8) | data[pos + 6]
+                return width, height
+            pos += seg_len
+        raise AssertionError("No SOF marker found in JPEG")
+
+    def test_streaming_vfr_dense_parity_with_frame_at(self):
+        vfr_offset = self.root / "vfr_offset.mov"
+        generate(vfr_offset, ["color=orange:s=160x120:r=10:d=2.5"], [
+            "-vf", "select='eq(n,0)+eq(n,1)+eq(n,4)+eq(n,9)+eq(n,14)+eq(n,18)+eq(n,22)',setpts=PTS+3.5/TB",
+            "-fps_mode", "passthrough", "-bf", "0", "-g", "4"])
+
+        for name, start, end, fps in (
+            ("vfr.mp4", 0, 1.9, 4),
+            ("vfr.mp4", 0, 1.9, 20),
+            ("vfr_offset.mov", 0, 2.2, 3),
+            ("vfr_offset.mov", 0, 2.2, 10),
+        ):
+            with self.subTest(name=name, fps=fps):
+                with mock.patch.object(media, "frame_at", side_effect=AssertionError("expected streaming")):
+                    stream_res = m.read_segment(self.root, name, start, end, fps=fps, width=128,
+                                                modalities=["frames"])
+                with mock.patch.object(m, "DENSE_MIN_TARGETS", 10**9), \
+                        mock.patch.object(media, "stream_frames", side_effect=AssertionError("expected frame_at")):
+                    single_res = m.read_segment(self.root, name, start, end, fps=fps, width=128,
+                                                modalities=["frames"])
+
+                s_stream = summary(stream_res)
+                s_single = summary(single_res)
+                self.assertEqual(s_stream["missing_frames"], s_single["missing_frames"])
+                self.assertEqual(len(s_stream["frames"]), len(s_single["frames"]))
+                for f_st, f_si in zip(s_stream["frames"], s_single["frames"]):
+                    for key in ("sample_index", "sample_end_index", "pts", "timestamp_seconds",
+                                "requested_seconds", "time_base"):
+                        self.assertEqual(f_st[key], f_si[key])
+                imgs_stream = images(stream_res)
+                imgs_single = images(single_res)
+                self.assertEqual(len(imgs_stream), len(imgs_single))
+                self.assertEqual([self._jpeg_dimensions(im) for im in imgs_stream],
+                                 [self._jpeg_dimensions(im) for im in imgs_single])
+
+    def test_streaming_small_page_bytes_pagination_consistency(self):
+        clip = self.root / "dense_gop.mp4"
+        generate(clip, ["testsrc2=s=640x360:r=24:d=8"], ["-g", "120", "-bf", "3"])
+        args = (clip.name, 1, 7, 2, 480, ["frames"])
+        whole = m.read_segment(self.root, *args, page_bytes=2 * 1024 * 1024)
+        s_whole = summary(whole)
+        self.assertEqual(len(s_whole["frames"]), 12)
+        self.assertFalse(s_whole["missing_frames"])
+
+        for budget in (64 * 1024, 128 * 1024):
+            with self.subTest(page_bytes=budget):
+                pages = list(self.pages(*args, page_bytes=budget))
+                self.assertGreater(len(pages), 1)
+                stitched_frames = [f for p in pages for f in summary(p)["frames"]]
+                stitched_missing = [f for p in pages for f in summary(p)["missing_frames"]]
+                stitched_images = [im for p in pages for im in images(p)]
+                self.assertEqual(stitched_frames, s_whole["frames"])
+                self.assertEqual(stitched_missing, s_whole["missing_frames"])
+                self.assertEqual(stitched_images, images(whole))
+
+    def test_adaptive_routing_dense_vs_sparse_and_boundaries(self):
+        # Sparse sampling -> frame_at only
+        with mock.patch.object(media, "stream_frames", side_effect=AssertionError("must not stream sparse")):
+            sparse = summary(m.read_segment(self.root, "sparse.mp4", 0, 76, 0.04, 128, ["frames"]))
+            self.assertEqual([f["timestamp_seconds"] for f in sparse["frames"]], [0, 25, 50, 75])
+
+        # Dense sampling -> stream_frames only
+        with mock.patch.object(media, "frame_at", side_effect=AssertionError("must stream dense")):
+            dense = summary(m.read_segment(self.root, "fixture.mp4", 0, 3, 2, 128, ["frames"]))
+            self.assertEqual(len(dense["frames"]), 6)
+
+        # Single remaining target -> frame_at only
+        with mock.patch.object(media, "stream_frames", side_effect=AssertionError("single target uses frame_at")):
+            single = summary(m.read_segment(self.root, "fixture.mp4", 0, 1, 1, 128, ["frames"]))
+            self.assertEqual(len(single["frames"]), 1)
+
+        # Boundary fast-paths -> neither frame_at nor stream_frames
+        with mock.patch.object(media, "frame_at", side_effect=AssertionError("outside stream")), \
+                mock.patch.object(media, "stream_frames", side_effect=AssertionError("outside stream")):
+            before = summary(m.read_segment(self.root, "tail.mov", 0, 0.5, 4, 128, ["frames"]))
+            self.assertEqual(before["missing_frames"][0]["reason"], "before_video_start")
+            after = summary(m.read_segment(self.root, "tail.mov", 2.75, 34, 40, 128, ["frames"]))
+            self.assertEqual(after["missing_frames"][0]["reason"], "video_ended")
+
+    def test_streaming_budget_timeout_cleanup_and_sanitized_errors(self):
+        clip = self.root / "cleanup_clip.mp4"
+        generate(clip, ["testsrc2=s=640x360:r=24:d=6"], ["-g", "120", "-bf", "3"])
+
+        # 1. byte_budget early stop immediately terminates and reaps ffmpeg
+        spawned = []
+        real_popen = subprocess.Popen
+
+        def tracking_popen(args, *rest, **kwargs):
+            proc = real_popen(args, *rest, **kwargs)
+            if args and args[0] == "ffmpeg":
+                spawned.append(proc)
+            return proc
+
+        with mock.patch.object(subprocess, "Popen", side_effect=tracking_popen):
+            first = summary(m.read_segment(self.root, clip.name, 0, 6, 2, 480, ["frames"], page_bytes=64 * 1024))
+        self.assertEqual(first["stop_reason"], "byte_budget")
+        self.assertGreater(len(first["frames"]), 0)
+        self.assertLess(first["next_sample_index"], first["sample_count"])
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll(), "ffmpeg process must be terminated and reaped on byte_budget stop")
+
+        # 2. PageTimeout mid-stream terminates and reaps the child process promptly
+        slow_procs = []
+
+        def slow_popen(args, *rest, **kwargs):
+            if not args or args[0] != "ffmpeg":
+                return real_popen(args, *rest, **kwargs)
+            proc = real_popen(
+                [sys.executable, "-B", "-c", "import time; time.sleep(30)"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            slow_procs.append(proc)
+            return proc
+
+        with mock.patch.object(subprocess, "Popen", side_effect=slow_popen):
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(media.PageTimeout, "page_seconds") as ctx:
+                m.read_segment(self.root, clip.name, 0, 6, 2, 480, ["frames"], page_seconds=0.3)
+            elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(len(slow_procs), 1)
+        self.assertIsNotNone(slow_procs[0].poll(), "child process must be terminated and reaped on PageTimeout")
+        self.assertNotIn(str(self.root), str(ctx.exception))
+
+        # 3. Sanitized error handling: FFmpeg stderr and host paths must never leak
+        secret_stderr = f"SECRET_FFMPEG_STDERR {self.root}/cleanup_clip.mp4\n".encode()
+
+        def failing_popen(args, *rest, **kwargs):
+            if not args or args[0] != "ffmpeg":
+                return real_popen(args, *rest, **kwargs)
+            return real_popen(
+                [sys.executable, "-B", "-c",
+                 f"import sys; sys.stderr.buffer.write({secret_stderr!r}); sys.exit(42)"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+
+        with mock.patch.object(subprocess, "Popen", side_effect=failing_popen):
+            with self.assertRaisesRegex(media.MediaError, r"ffmpeg failed \(exit 42\)") as ctx:
+                m.read_segment(self.root, clip.name, 0, 6, 2, 480, ["frames"])
+        err_msg = str(ctx.exception)
+        self.assertNotIn("SECRET_FFMPEG_STDERR", err_msg)
+        self.assertNotIn(str(self.root), err_msg)
+
+        # 4. Spoofed / mismatched showinfo in stream_frames is rejected
+        src = media.Source(
+            self.fixture, Fraction(0), Fraction(4),
+            media.Track(0, Fraction(1, 24), Fraction(0), Fraction(4)),
+            None, 96, 64, 24.0,
+        )
+        mismatched_stderr = (
+            b"[Parsed_showinfo_1 @ 0x1] [info] config in time_base: 1/24, frame_rate: 24/1\n"
+            b"[Parsed_showinfo_1 @ 0x2] [info] n:   0 pts:    0 pts_time:0\n"
+        )
+        valid_jpeg = b"\xff\xd8\xff\xda\x00\x04\x00\x00\x00\x00\xff\xd9"
+
+        def spoofed_popen(*args, **kwargs):
+            return real_popen(
+                [sys.executable, "-B", "-c",
+                 f"import sys; sys.stdout.buffer.write({valid_jpeg!r}); "
+                 f"sys.stderr.buffer.write({mismatched_stderr!r})"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+
+        with mock.patch.object(subprocess, "Popen", side_effect=spoofed_popen):
+            with self.assertRaisesRegex(media.MediaError, "Cannot verify decoded frame"):
+                with media.stream_frames(src, Fraction(0), Fraction(3), Fraction(1), 0, 3, 96,
+                                         time.monotonic() + 10) as stream:
+                    list(stream)
+
+    def test_jpeg_stream_parser_edge_cases(self):
+        # JPEG 1 has APP1 containing embedded 0xFF 0xD9 bytes + SOS with byte-stuffed 0xFF 0x00 and RST0 0xFF 0xD0
+        app1_payload = b"EXIF\xff\xd9THUMB"
+        app1 = b"\xff\xe1" + (len(app1_payload) + 2).to_bytes(2, "big") + app1_payload
+        sos = b"\xff\xda\x00\x04\x01\x02"
+        scan = b"\x11\x22\xff\x00\x33\xff\xd0\x44\xff\xff"
+        jpg1 = b"\xff\xd8" + app1 + sos + scan + b"\xd9"
+        jpg2 = b"\xff\xd8\xff\xda\x00\x02\xaa\xbb\xff\xd9"
+        combined = jpg1 + jpg2
+
+        # Feed 1 byte at a time
+        parser = media._JpegStreamParser()
+        out = []
+        for i in range(len(combined)):
+            out.extend(parser.feed(combined[i:i + 1]))
+        parser.finish()
+        self.assertEqual(out, [jpg1, jpg2])
+
+        # Truncated JPEG fails on finish()
+        trunc = media._JpegStreamParser()
+        trunc.feed(jpg1[:-1])
+        with self.assertRaises(media.MediaError):
+            trunc.finish()
+
+        # Invalid SOI fails immediately
+        bad = media._JpegStreamParser()
+        with self.assertRaises(media.MediaError):
+            bad.feed(b"\x00\x00")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

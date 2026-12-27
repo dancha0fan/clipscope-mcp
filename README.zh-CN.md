@@ -52,7 +52,7 @@ ClipScope 把这一步搬回本机，直接调用本地的 FFmpeg 和 FFprobe �
 
    Windows 路径可以直接写正斜杠。没配这个变量时，工具会拒绝读取任何媒体文件；分享配置文件前记得去掉本机路径。
 
-   为保持 Windows 开箱可用，两个清单默认使用 `"command": "python"`。如果你在 macOS 12.3+ 或未安装 `python-is-python3` 的 Debian/Ubuntu 上，`PATH` 中没有 `python` 命令，请同时把 `mcp.json` 和 `.mcp.json` 里的 `"command"` 改为 `"python3"` 或本机 Python 3.10+ 解释器的绝对路径（例如 `/usr/bin/python3`）。
+   由于 Agent Plugins 1.0 的 `mcp.json` 与 Codex 的 `.mcp.json` 仅支持单一静态 `"command"` 字段（不支持按操作系统分支或命令回退），两个清单目前保留 `"command": "python"` 以兼容 Windows，无法在 POSIX 主机上自动切换为 `python3`。如果你在 macOS 12.3+ 或未安装 `python-is-python3` 的 Debian/Ubuntu 上，`PATH` 中没有 `python` 命令，必须手动同时把 `mcp.json` 和 `.mcp.json` 里的 `"command"` 改为 `"python3"` 或本机 Python 3.10+ 解释器的绝对路径（例如 `/usr/bin/python3`）。
 
 3. 在克隆目录的上一级注册插件市场并安装：
 

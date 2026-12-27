@@ -6,7 +6,6 @@ import io
 import json
 import math
 import os
-import shutil
 import struct
 import subprocess
 import sys
@@ -528,27 +527,13 @@ class Tests(unittest.TestCase):
         self.assertEqual(servers, {"mcpServers": {"local_video": {
             "command": "python", "args": ["-B", "${PLUGIN_ROOT}/video_mcp.py"], "cwd": "${PLUGIN_ROOT}"}}})
 
-    def _resolve_manifest_command(self, cfg):
-        cmd = cfg["command"]
-        self.assertIn(cmd, ("python", "python3"))
-        raw_args = cfg["args"]
-        self.assertEqual(len(raw_args), 2)
-        expanded_args = [x.replace("${PLUGIN_ROOT}", str(ROOT)) for x in raw_args]
-        self.assertFalse(any("${PLUGIN_ROOT}" in x for x in expanded_args))
-        self.assertEqual(expanded_args[0], "-B")
-        self.assertEqual(Path(expanded_args[1]).resolve(), (ROOT / "video_mcp.py").resolve())
-        cwd = cfg["cwd"].replace("${PLUGIN_ROOT}", str(ROOT))
-        self.assertNotIn("${PLUGIN_ROOT}", cwd)
-        self.assertEqual(Path(cwd).resolve(), ROOT.resolve())
-        executable = shutil.which(cmd) or sys.executable
-        return [executable, *expanded_args], cwd
-
     def test_plugin_stdio_commands(self):
         args = {"source": "fixture.mp4", "start_seconds": 1, "end_seconds": 2}
         for manifest in ("mcp.json", ".mcp.json"):
             with self.subTest(manifest=manifest):
                 cfg = json.loads((ROOT / manifest).read_text(encoding="utf-8"))["mcpServers"]["local_video"]
-                server, cwd = self._resolve_manifest_command(cfg)
+                server = [cfg["command"], *(x.replace("${PLUGIN_ROOT}", str(ROOT)) for x in cfg["args"])]
+                cwd = cfg["cwd"].replace("${PLUGIN_ROOT}", str(ROOT))
                 query = request("read_segment", args)
                 missing = exchange([query], server=server, cwd=cwd)[0]["result"]
                 self.assertTrue(missing["isError"])
@@ -557,27 +542,6 @@ class Tests(unittest.TestCase):
                 self.assertFalse(result["isError"])
                 self.assertEqual(len(images(result["content"])), 1)
                 self.assertEqual(len(pcm(result["content"])), 32000)
-
-    def test_plugin_stdio_command_fallback(self):
-        args = {"source": "fixture.mp4", "start_seconds": 1, "end_seconds": 2}
-        cfg = json.loads((ROOT / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["local_video"]
-        with mock.patch("shutil.which", return_value=None) as which_mock:
-            server, cwd = self._resolve_manifest_command(cfg)
-        which_mock.assert_called_once_with(cfg["command"])
-        self.assertEqual(server[0], sys.executable)
-        self.assertEqual(server[1], "-B")
-        self.assertEqual(Path(server[2]).resolve(), (ROOT / "video_mcp.py").resolve())
-        self.assertEqual(Path(cwd).resolve(), ROOT.resolve())
-        result = exchange([request("read_segment", args)], server=server, cwd=cwd, root=self.root)[0]["result"]
-        self.assertFalse(result["isError"])
-        self.assertEqual(len(images(result["content"])), 1)
-        self.assertEqual(len(pcm(result["content"])), 32000)
-
-        resolved_path = "/usr/bin/python3"
-        with mock.patch("shutil.which", return_value=resolved_path) as which_mock:
-            server_found, _ = self._resolve_manifest_command(cfg)
-        which_mock.assert_called_once_with(cfg["command"])
-        self.assertEqual(server_found[0], resolved_path)
 
     def test_stdio_cursor_roundtrip(self):
         args = {"source": "fixture.mp4", "start_seconds": 0, "end_seconds": 1, "fps": 4,

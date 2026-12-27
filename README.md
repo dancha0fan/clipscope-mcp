@@ -52,6 +52,8 @@ Requires Python 3.10+ with FFmpeg and FFprobe on `PATH` (no pip packages needed)
 
    Forward slashes work on Windows. If `LOCAL_VIDEO_ROOT` is unset, the server refuses to read any media. Remove your local path before sharing the config.
 
+   Both manifests default to `"command": "python"` for Windows compatibility. On macOS 12.3+ or Debian/Ubuntu systems where `python` is not on `PATH` (for example, without `python-is-python3`), change `"command"` in both `mcp.json` and `.mcp.json` to `"python3"` or an absolute Python 3.10+ interpreter path (such as `/usr/bin/python3`).
+
 3. From the parent directory of your checkout, register the marketplace and install the plugin:
 
    ~~~sh

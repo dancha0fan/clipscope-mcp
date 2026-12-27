@@ -4,17 +4,21 @@
 
 ## Standalone MCP / 独立 MCP
 
-Use Python 3.10+ and a recent FFmpeg build. Put python, ffmpeg and ffprobe on the server's PATH. The tests also require lavfi, libx264 and AAC encoding.
+Use Python 3.10+ and a recent FFmpeg build. Put `python` (or `python3` on macOS 12.3+ and Debian/Ubuntu), `ffmpeg` and `ffprobe` on the server's `PATH`. The tests also require lavfi, libx264 and AAC encoding.
 
 From the package root, start the stdio server with an explicitly selected media directory:
 
 ```sh
+# Windows (or systems with python on PATH)
 python -B video_mcp.py --root "<media-directory>"
+
+# macOS 12.3+ and Debian/Ubuntu (where only python3 is on PATH)
+python3 -B video_mcp.py --root "<media-directory>"
 ```
 
-The server expects newline-delimited JSON-RPC on stdin. For MCP client configuration, use the server command and absolute script path; LOCAL_VIDEO_ROOT can also be set in the server process environment. An explicit --root takes priority. No root means media calls return a configuration error.
+The server expects newline-delimited JSON-RPC on stdin. For MCP client configuration, use the server command (`python`, `python3`, or an absolute Python 3.10+ interpreter path such as `/usr/bin/python3`) and absolute script path; `LOCAL_VIDEO_ROOT` can also be set in the server process environment. An explicit `--root` takes priority. No root means media calls return a configuration error.
 
-在项目根目录运行上述命令，通过标准输入接收 JSON-RPC。第三方 MCP 客户端应配置明确的媒体目录、服务命令与脚本绝对路径。未设置根目录时不读取媒体。
+在项目根目录运行上述命令，通过标准输入接收 JSON-RPC。macOS 12.3+ 及未安装 `python-is-python3` 的 Debian/Ubuntu 系统请改用 `python3 -B video_mcp.py --root "<media-directory>"` 或本机 Python 3.10+ 解释器的绝对路径（如 `/usr/bin/python3`）。第三方 MCP 客户端应配置明确的媒体目录、服务命令与脚本绝对路径。未设置根目录时不读取媒体。
 
 ## Codex installation alternatives / Codex 安装方式
 
@@ -25,9 +29,9 @@ codex plugin marketplace add dancha0fan/clipscope-mcp
 codex plugin add clipscope-mcp@clipscope
 ```
 
-This installs the plugin but does not grant media access. Choose either the local or the Git route, not both. The portable Agent Plugins 1.0 entry points are plugin.json and mcp.json; the Codex overlay uses .codex-plugin/plugin.json and .mcp.json. Both start python -B ${PLUGIN_ROOT}/video_mcp.py and expose skills/local-video/SKILL.md. Keep hidden files when copying. See the [Codex plugin guide](https://developers.openai.com/plugins/build/plugins).
+This installs the plugin but does not grant media access. Choose either the local or the Git route, not both. The portable Agent Plugins 1.0 entry points are `plugin.json` and `mcp.json`; the Codex overlay uses `.codex-plugin/plugin.json` and `.mcp.json`. Both default to `"command": "python"` (starting `python -B ${PLUGIN_ROOT}/video_mcp.py`) for Windows compatibility and expose `skills/local-video/SKILL.md`. On macOS 12.3+ or Debian/Ubuntu systems without `python` on `PATH`, set `"command"` in both `mcp.json` and `.mcp.json` to `"python3"` or an absolute Python 3.10+ interpreter path (such as `/usr/bin/python3`). Keep hidden files when copying. See the [Codex plugin guide](https://developers.openai.com/plugins/build/plugins).
 
-推荐按首页配置本地副本。如果已为服务进程单独设置媒体目录，也可直接从 GitHub 市场安装，但该命令本身不会授权读取文件。两种安装方式选一种即可。
+推荐按首页配置本地副本。为兼容 Windows，两个清单默认使用 `"command": "python"`；macOS 12.3+ 及未安装 `python-is-python3` 的 Debian/Ubuntu 用户请将 `mcp.json` 与 `.mcp.json` 中的 `"command"` 改为 `"python3"` 或本机 Python 3.10+ 解释器绝对路径（例如 `/usr/bin/python3`）。如果已为服务进程单独设置媒体目录，也可直接从 GitHub 市场安装，但该命令本身不会授权读取文件。两种安装方式选一种即可。
 
 ## Tools / 工具
 

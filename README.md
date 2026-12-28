@@ -52,6 +52,13 @@ Requires Python 3.10+ with FFmpeg and FFprobe on `PATH` (no pip packages needed)
 
    Forward slashes work on Windows. If `LOCAL_VIDEO_ROOT` is unset, the server refuses to read any media. Remove your local path before sharing the config.
 
+   Because Agent Plugins 1.0 `mcp.json` and Codex `.mcp.json` only accept a single static `"command"` token (with no OS-conditional branching) and Agent Plugins 1.0 forbids absolute paths in `mcp.json` (`command` must be a bare executable name on `PATH` or a `./`-relative path), both manifests currently keep `"command": "python"` for Windows compatibility and cannot auto-select `python3` on POSIX hosts. On macOS 12.3+ or Debian/Ubuntu systems where `python` is not on `PATH`, either provide `python` on `PATH` (for example, via `python-is-python3` on Debian/Ubuntu) or manually change `"command"` in both `mcp.json` and `.mcp.json` to the bare command `"python3"` (do **not** use an absolute path in plugin manifests; absolute Python 3.10+ paths only apply to standalone third-party MCP client configs in [docs/tools.md](docs/tools.md#standalone-mcp--独立-mcp)). Before switching to `"python3"`, verify it resolves to a real Python >= 3.10 interpreter (not a macOS Xcode Command Line Tools stub or older version):
+
+   ~~~sh
+   command -v python3
+   python3 --version
+   ~~~
+
 3. From the parent directory of your checkout, register the marketplace and install the plugin:
 
    ~~~sh
@@ -69,6 +76,6 @@ For other MCP clients or an existing marketplace, see [setup and tool reference]
 
 ClipScope keeps the raw video file on your machine, though your MCP client still sends tool arguments, metadata and extracted frames or audio to the remote model. Treat it as local preprocessing rather than fully offline inference.
 
-The repo includes 26 offline regression tests and has been verified in Codex with isolated marketplace and ZIP installs. Details are in [verification.md](verification.md).
+The repo includes 41 offline regression tests and has been verified in Codex with isolated marketplace and ZIP installs. Details (including historical v0.2.0 verification records and v0.3.0 pre-release candidate runs) are in [verification.md](verification.md).
 
 Licensed under [MIT](LICENSE).

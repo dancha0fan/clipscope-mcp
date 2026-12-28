@@ -36,3 +36,19 @@ A single native Codex desktop turn (GPT-6.3 Astra, persistent) called the instal
 Under the final ClipScope MCP name, an isolated Codex home also registered the local marketplace and listed clipscope-mcp@clipscope v0.2.0 as installed and enabled. The tested release source reuses the same runtime implementation.
 
 Page budgets are local settings. The public source is licensed under MIT. The runtime code differs from the tested pre-release only in its reported server name.
+
+---
+
+# ClipScope MCP 0.3.0 pre-release candidate verification (2026-12-29)
+
+Scope: strictly bound to pre-release candidate SHA `d0d78b3d4ed2e80fff0491e7c6a749afdc4f823f` (PR #6 candidate). This is a pre-release candidate SHA, **not** the final combined merge SHA of PR #6 + PR #3 on `main`; the final combined `main` branch is not verified by these runs and requires separate re-verification after merge.
+
+## Offline regression (candidate `d0d78b3d4ed2e80fff0491e7c6a749afdc4f823f`)
+
+- **Windows (Python 3.11.9 / FFmpeg 9.0):** `python -B -m unittest -v test_video` -> `41/41` passed in `51.854s` (exit 0, 0 failures / 0 errors / 0 skips).
+- **Ubuntu 24.04.5 (Python 3.12.16 / FFmpeg 6.1.1):** `python3 -B -m unittest -v test_video` -> `41/41` passed in `68.453s` (exit 0, 0 failures / 0 errors / 0 skips).
+
+## Untested / remaining verification
+
+- **macOS:** Not tested.
+- **Final combined `main` branch (after merging PR #6 + PR #3):** Not verified here; requires separate re-verification after merge.

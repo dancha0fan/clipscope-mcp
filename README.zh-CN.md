@@ -52,6 +52,13 @@ ClipScope 把这一步搬回本机，直接调用本地的 FFmpeg 和 FFprobe �
 
    Windows 路径可以直接写正斜杠。没配这个变量时，工具会拒绝读取任何媒体文件；分享配置文件前记得去掉本机路径。
 
+   由于 Agent Plugins 1.0 的 `mcp.json` 与 Codex 的 `.mcp.json` 仅支持单一静态 `"command"` 字段（不支持按操作系统分支或命令回退），且 Agent Plugins 1.0 规定 `mcp.json` 中的 `command` 只能是 `PATH` 中的裸命令名或 `./` 相对路径（不允许绝对路径），两个清单目前保留 `"command": "python"` 以兼容 Windows，无法在 POSIX 主机上自动切换为 `python3`。如果你在 macOS 12.3+ 或 Debian/Ubuntu 上，`PATH` 中没有 `python` 命令，请确保 `PATH` 中有可用的 `python`（例如在 Debian/Ubuntu 上安装 `python-is-python3`），或者手动同时把 `mcp.json` 和 `.mcp.json` 里的 `"command"` 改为裸命令名 `"python3"`（不要在插件清单里填绝对路径；绝对路径仅适用于 [独立 MCP 配置](docs/tools.md#standalone-mcp--独立-mcp) 中的第三方客户端）。切换为 `"python3"` 前，请先运行以下检查，确认 `python3` 指向真实解释器（而非 macOS Xcode Command Line Tools 占位程序）且版本 `>= 3.10`：
+
+   ~~~sh
+   command -v python3
+   python3 --version
+   ~~~
+
 3. 在克隆目录的上一级注册插件市场并安装：
 
    ~~~sh
@@ -69,6 +76,6 @@ ClipScope 把这一步搬回本机，直接调用本地的 FFmpeg 和 FFprobe �
 
 ClipScope 不会把原始视频文件传出去，但 MCP 客户端仍会把提取出的画面、音频、元数据和调用参数发给远端模型，属于本地预处理，别当成完全离线推理。
 
-仓库内置 26 项离线回归测试，并在真实 Codex 环境和隔离安装下做过验证，详见[验证记录](verification.md)。
+仓库内置 41 项离线回归测试，并在真实 Codex 环境和隔离安装下做过验证，详见[验证记录](verification.md)（包含历史 v0.2.0 验证记录与 v0.3.0 预发布候选提交检查）。
 
 协议：[MIT](LICENSE)。

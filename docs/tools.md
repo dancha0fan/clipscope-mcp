@@ -6,6 +6,13 @@
 
 Use Python 3.10+ and a recent FFmpeg build. Put `python` (or `python3` on macOS 12.3+ and Debian/Ubuntu), `ffmpeg` and `ffprobe` on the server's `PATH`. The tests also require lavfi, libx264 and AAC encoding.
 
+Before running with `python3` on macOS or Linux, verify that `python3` resolves to a real interpreter (not a macOS Xcode Command Line Tools stub) with version >= 3.10:
+
+```sh
+command -v python3
+python3 --version
+```
+
 From the package root, start the stdio server with an explicitly selected media directory:
 
 ```sh
@@ -16,9 +23,9 @@ python -B video_mcp.py --root "<media-directory>"
 python3 -B video_mcp.py --root "<media-directory>"
 ```
 
-The server expects newline-delimited JSON-RPC on stdin. For MCP client configuration, use the server command (`python`, `python3`, or an absolute Python 3.10+ interpreter path such as `/usr/bin/python3`) and absolute script path; `LOCAL_VIDEO_ROOT` can also be set in the server process environment. An explicit `--root` takes priority. No root means media calls return a configuration error.
+The server expects newline-delimited JSON-RPC on stdin. For third-party standalone MCP client configurations (outside Agent Plugins 1.0 `mcp.json` / Codex `.mcp.json`), you may configure `python`, `python3`, or an absolute Python 3.10+ interpreter path when supported by that host, along with the absolute script path; on macOS, do not blindly point to `/usr/bin/python3` without checking `python3 --version` because it may be an Xcode Command Line Tools stub or older than Python 3.10 (for example 3.9.6). `LOCAL_VIDEO_ROOT` can also be set in the server process environment. An explicit `--root` takes priority. No root means media calls return a configuration error.
 
-在项目根目录运行上述命令，通过标准输入接收 JSON-RPC。macOS 12.3+ 及未安装 `python-is-python3` 的 Debian/Ubuntu 系统请改用 `python3 -B video_mcp.py --root "<media-directory>"` 或本机 Python 3.10+ 解释器的绝对路径（如 `/usr/bin/python3`）。第三方 MCP 客户端应配置明确的媒体目录、服务命令与脚本绝对路径。未设置根目录时不读取媒体。
+在项目根目录运行上述命令，通过标准输入接收 JSON-RPC。在 macOS 或 Linux 上使用 `python3` 前，请先运行 `command -v python3` 与 `python3 --version`，确认指向真实解释器（而非 macOS Xcode Command Line Tools 占位程序）且版本 `>= 3.10`。对于第三方独立 MCP 客户端配置（非 Agent Plugins 1.0 的 `mcp.json` / Codex 的 `.mcp.json`），在宿主支持的情况下可填写 `python`、`python3` 或本机 Python 3.10+ 解释器的绝对路径（并配脚本绝对路径与明确的媒体目录）；在 macOS 上不要盲目填写 `/usr/bin/python3`，它可能是 Xcode Command Line Tools 占位程序或低于 3.10 的版本（例如 3.9.6）。未设置根目录时不读取媒体。
 
 ## Codex installation alternatives / Codex 安装方式
 
@@ -29,9 +36,9 @@ codex plugin marketplace add dancha0fan/clipscope-mcp
 codex plugin add clipscope-mcp@clipscope
 ```
 
-This installs the plugin but does not grant media access. Choose either the local or the Git route, not both. The portable Agent Plugins 1.0 entry points are `plugin.json` and `mcp.json`; the Codex overlay uses `.codex-plugin/plugin.json` and `.mcp.json`. Because both schemas only accept a single static `"command"` token with no OS-conditional branching, both manifests currently keep `"command": "python"` (starting `python -B ${PLUGIN_ROOT}/video_mcp.py`) for Windows compatibility and expose `skills/local-video/SKILL.md`. On macOS 12.3+ or Debian/Ubuntu systems without `python` on `PATH`, plugin launch will fail with `ENOENT` unless you manually set `"command"` in both `mcp.json` and `.mcp.json` to `"python3"` or an absolute Python 3.10+ interpreter path (such as `/usr/bin/python3`), or provide `python` on `PATH` (for example via `python-is-python3`). Keep hidden files when copying. See the [Codex plugin guide](https://developers.openai.com/plugins/build/plugins).
+This installs the plugin but does not grant media access. Choose either the local or the Git route, not both. The portable Agent Plugins 1.0 entry points are `plugin.json` and `mcp.json`; the Codex overlay uses `.codex-plugin/plugin.json` and `.mcp.json`. Because both schemas only accept a single static `"command"` token with no OS-conditional branching—and Agent Plugins 1.0 restricts `mcp.json` `"command"` to a bare executable name on `PATH` or a `./`-relative path (absolute paths are not valid)—both manifests currently keep `"command": "python"` (starting `python -B ${PLUGIN_ROOT}/video_mcp.py`) for Windows compatibility and expose `skills/local-video/SKILL.md`. On macOS 12.3+ or Debian/Ubuntu systems without `python` on `PATH`, plugin launch will fail with `ENOENT` unless you manually set `"command"` in both `mcp.json` and `.mcp.json` to the bare command `"python3"` (after confirming with `command -v python3` and `python3 --version` that it resolves to a real Python >= 3.10 interpreter, not a macOS Xcode stub), or provide `python` (>= 3.10) on `PATH` (for example via `python-is-python3` on Debian/Ubuntu). Do not put absolute interpreter paths in `mcp.json` or `.mcp.json`. Keep hidden files when copying. See the [Codex plugin guide](https://developers.openai.com/plugins/build/plugins).
 
-推荐按首页配置本地副本。由于 `mcp.json` 与 `.mcp.json` 仅支持单一静态 `"command"` 字段（无按系统分支或命令回退能力），两个清单目前保留 `"command": "python"` 以兼容 Windows；在 macOS 12.3+ 及未安装 `python-is-python3` 的 Debian/Ubuntu 上，直接启动插件会因找不到 `python` 而报 `ENOENT`，需手动将 `mcp.json` 与 `.mcp.json` 中的 `"command"` 改为 `"python3"` 或本机 Python 3.10+ 解释器绝对路径（例如 `/usr/bin/python3`），或在 `PATH` 中提供 `python`。如果已为服务进程单独设置媒体目录，也可直接从 GitHub 市场安装，但该命令本身不会授权读取文件。两种安装方式选一种即可。
+推荐按首页配置本地副本。由于 `mcp.json` 与 `.mcp.json` 仅支持单一静态 `"command"` 字段（无按系统分支或命令回退能力），且 Agent Plugins 1.0 规定 `mcp.json` 中的 `"command"` 只能是 `PATH` 中的裸命令名或 `./` 相对路径（不允许绝对路径），两个清单目前保留 `"command": "python"` 以兼容 Windows；在 macOS 12.3+ 及未安装 `python-is-python3` 的 Debian/Ubuntu 上，直接启动插件会因找不到 `python` 而报 `ENOENT`，需手动将 `mcp.json` 与 `.mcp.json` 中的 `"command"` 改为裸命令名 `"python3"`（先用 `command -v python3` 和 `python3 --version` 确认指向真实 Python >= 3.10 解释器而非 macOS Xcode 占位程序），或在 `PATH` 中提供可用的 `python`（>= 3.10，例如在 Debian/Ubuntu 上安装 `python-is-python3`）；不要在 `mcp.json` 或 `.mcp.json` 中填写绝对路径。如果已为服务进程单独设置媒体目录，也可直接从 GitHub 市场安装，但该命令本身不会授权读取文件。两种安装方式选一种即可。
 
 ## Tools / 工具
 

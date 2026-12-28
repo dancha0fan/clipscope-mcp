@@ -569,7 +569,8 @@ def audio_block(src, first, stop, deadline):
         p.stderr, re.MULTILINE)]
     if not stamps and not p.stdout:
         return b"", []
-    if not stamps or (stamps[0][0] != first and not (first <= 0 and first < stamps[0][0] < stop)):
+    track_start = math.ceil((src.origin + (src.audio.start or Fraction(0))) * SAMPLE_RATE)
+    if not stamps or (stamps[0][0] != first and not (first <= max(0, track_start) and first < stamps[0][0] < stop)):
         raise MediaError("Audio does not start on the requested sample boundary")
     if len(p.stdout) != 2 * sum(size for _, size in stamps):
         raise MediaError("Inconsistent decoded audio sample count")

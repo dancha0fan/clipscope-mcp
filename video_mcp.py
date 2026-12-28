@@ -18,7 +18,7 @@ import local_media as media
 from local_media import BLOCK_SAMPLES, SAMPLE_RATE, MediaError, PageTimeout, source_path
 
 NAME = "clipscope-mcp"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 PAGE_BYTES = 640 * 1024
 PAGE_SECONDS = 10
 MAX_PAGE_BYTES = 8 * 1024 * 1024

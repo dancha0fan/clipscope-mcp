@@ -846,6 +846,46 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(media.MediaError, "Audio does not start on the requested sample boundary"):
                 media.audio_block(fine_src, 1000, 2000, deadline)
 
+        # Positive container origin: leading gap at track_start is padded; mid-stream or pre-first stamp raises MediaError
+        pos_origin_src = media.Source(
+            self.fixture, Fraction(9997, 1000), Fraction(4),
+            media.Track(0, Fraction(1, 1000), Fraction(0), Fraction(4)),
+            media.Track(1, Fraction(1, 1000), Fraction(0), Fraction(4)),
+            96, 64, 24.0,
+        )
+        pos_gap_pcm = b"\x05\x00" * 176
+        pos_gap_stderr = b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:160000 nb_samples:176\n"
+        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, pos_gap_pcm, pos_gap_stderr)):
+            raw, gaps = media.audio_block(pos_origin_src, 159952, 160176, deadline)
+            self.assertEqual(gaps, [(159952, 160000)])
+            self.assertEqual(raw, b"\x00\x00" * 48 + pos_gap_pcm)
+        pos_mid_stderr = b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:161050 nb_samples:100\n"
+        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"\x00" * 200, pos_mid_stderr)):
+            with self.assertRaisesRegex(media.MediaError, "Audio does not start on the requested sample boundary"):
+                media.audio_block(pos_origin_src, 161000, 162000, deadline)
+        pos_before_stderr = b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:159900 nb_samples:100\n"
+        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"\x00" * 200, pos_before_stderr)):
+            with self.assertRaisesRegex(media.MediaError, "Audio does not start on the requested sample boundary"):
+                media.audio_block(pos_origin_src, 159952, 160176, deadline)
+
+        # Late-start audio track: leading gap at track_start is padded; mid-stream seek still raises MediaError
+        late_audio_src = media.Source(
+            self.fixture, Fraction(0), Fraction(4),
+            media.Track(0, Fraction(1, 1000), Fraction(0), Fraction(4)),
+            media.Track(1, Fraction(1, 1000), Fraction(1497, 1000), Fraction(2503, 1000)),
+            96, 64, 24.0,
+        )
+        late_gap_pcm = b"\x06\x00" * 176
+        late_gap_stderr = b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:24000 nb_samples:176\n"
+        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, late_gap_pcm, late_gap_stderr)):
+            raw, gaps = media.audio_block(late_audio_src, 23952, 24176, deadline)
+            self.assertEqual(gaps, [(23952, 24000)])
+            self.assertEqual(raw, b"\x00\x00" * 48 + late_gap_pcm)
+        late_audio_mid_stderr = b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:25050 nb_samples:100\n"
+        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"\x00" * 200, late_audio_mid_stderr)):
+            with self.assertRaisesRegex(media.MediaError, "Audio does not start on the requested sample boundary"):
+                media.audio_block(late_audio_src, 25000, 26000, deadline)
+
         # FFmpeg failure raises MediaError
         failed = subprocess.CompletedProcess([], 1, b"", b"error")
         with mock.patch.object(subprocess, "run", return_value=failed):
@@ -983,6 +1023,34 @@ class Tests(unittest.TestCase):
             self.assertTrue(sa["pts_irregular"])
             self.assertEqual(sa["sample_count"], 669)
             self.assertEqual(pcm(res), expected_overlap_pcm)
+
+        # 6. Positive container origin (including audio.start=None) and late-start audio track
+        #    leading pre-roll gaps: pads silence, records discontinuities, and sets pts_irregular=True
+        for label, origin, audio_start, start_s, end_s, first_pts, expected_status in (
+            ("pos_origin", Fraction(9997, 1000), Fraction(0), 0, 224 / 16000, 160000, "complete"),
+            ("pos_origin_no_audio_start", Fraction(9997, 1000), None, 0, 224 / 16000, 160000, "complete"),
+            ("late_audio_start", Fraction(0), Fraction(1497, 1000), 0, 1.511, 24000, "late_start"),
+        ):
+            with self.subTest(case=label):
+                src_case = media.Source(
+                    self.fixture, origin, Fraction(4),
+                    media.Track(0, Fraction(1, 1000), Fraction(0), Fraction(4)),
+                    media.Track(1, Fraction(1, 1000), audio_start, Fraction(4)),
+                    96, 64, 24.0,
+                )
+                payload = b"\x07\x00" * 176
+                stderr = f"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:{first_pts} nb_samples:176\n".encode()
+                with mock.patch.object(media, "inspect", return_value=src_case), \
+                        mock.patch.object(media, "run",
+                                          return_value=subprocess.CompletedProcess([], 0, payload, stderr)):
+                    res = m.read_segment(self.root, "fixture.mp4", start_s, end_s, modalities=["audio"])
+                    s = summary(res)
+                    self.assertEqual(s["status"], "complete")
+                    self.assertEqual(s["audio_status"], expected_status)
+                    sa = s["audio"]
+                    self.assertTrue(sa["pts_irregular"])
+                    self.assertEqual(sa["sample_count"], 224)
+                    self.assertEqual(pcm(res), b"\x00\x00" * 48 + payload)
 
     def test_rotated_video_metadata_and_frames(self):
         base = self.root / "rotate_base.mp4"
@@ -1295,6 +1363,79 @@ class Tests(unittest.TestCase):
         bad = media._JpegStreamParser()
         with self.assertRaises(media.MediaError):
             bad.feed(b"\x00\x00")
+
+    def test_positive_origin_and_late_start_audio_regression(self):
+        # Positive container origin (-output_ts_offset 10) WebM/MKV
+        command([*FFMPEG, "-f", "lavfi", "-i", "color=c=red:s=160x120:r=24:d=4",
+                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+                 "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8",
+                 "-c:a", "libvorbis", "-output_ts_offset", "10",
+                 str(self.root / "pos_origin_vp8_vorbis.webm")])
+        command([*FFMPEG, "-f", "lavfi", "-i", "color=c=blue:s=160x120:r=24:d=4",
+                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+                 "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8",
+                 "-c:a", "libopus", "-output_ts_offset", "10",
+                 str(self.root / "pos_origin_vp9_opus.webm")])
+        generate(self.root / "pos_origin_h264_opus.mkv",
+                 ["color=c=green:s=160x120:r=24:d=4",
+                  "sine=frequency=440:sample_rate=48000:duration=4"],
+                 ["-c:a", "libopus", "-output_ts_offset", "10"])
+
+        # Late-start audio track (-itsoffset 1.5) WebM/MKV/MP4
+        command([*FFMPEG, "-f", "lavfi", "-i", "color=c=yellow:s=160x120:r=24:d=4",
+                 "-itsoffset", "1.5", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.5",
+                 "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8",
+                 "-c:a", "libvorbis", str(self.root / "late_audio_vp8_vorbis.webm")])
+        command([*FFMPEG, "-f", "lavfi", "-i", "color=c=cyan:s=160x120:r=24:d=4",
+                 "-itsoffset", "1.5", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.5",
+                 *VIDEO, "-c:a", "libopus", str(self.root / "late_audio_h264_opus.mkv")])
+        command([*FFMPEG, "-f", "lavfi", "-i", "color=c=magenta:s=160x120:r=24:d=4",
+                 "-itsoffset", "1.5", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.5",
+                 *VIDEO, "-c:a", "aac", str(self.root / "late_audio_h264_aac.mp4")])
+
+        cases = (
+            ("pos_origin_vp8_vorbis.webm", "positive_origin", "complete"),
+            ("pos_origin_vp9_opus.webm", "positive_origin", "complete"),
+            ("pos_origin_h264_opus.mkv", "positive_origin", "complete"),
+            ("late_audio_vp8_vorbis.webm", "late_audio", "late_start"),
+            ("late_audio_h264_opus.mkv", "late_audio", "late_start"),
+            ("late_audio_h264_aac.mp4", "late_audio", "late_start"),
+        )
+        for name, kind, expected_status in cases:
+            with self.subTest(name=name, kind=kind):
+                _, meta = m.probe(self.root, name)
+                if kind == "positive_origin":
+                    self.assertGreater(meta["source_start_seconds"], 9.0)
+                else:
+                    self.assertGreater(meta["audio_start_seconds"], 1.0)
+
+                args = (name, 0, 3, 1, 128, ["audio"])
+                whole = m.read_segment(self.root, *args)
+                sw = summary(whole)
+                self.assertEqual(sw["status"], "complete")
+                self.assertEqual(sw["audio_status"], expected_status)
+                audio = sw["audio"]
+                self.assertIsNotNone(audio)
+                self.assertEqual(audio["sample_rate"], 16000)
+                self.assertGreater(audio["sample_count"], 20000)
+                self.assertEqual(len(pcm(whole)), audio["sample_count"] * 2)
+                self.assertEqual(audio["end_sample"] - audio["start_sample"], audio["sample_count"])
+
+                pages = list(self.pages(*args, page_bytes=16000))
+                self.assertGreater(len(pages), 1)
+                pos = audio["start_sample"]
+                for i, page in enumerate(pages):
+                    sp = summary(page)
+                    self.assertEqual(sp["audio_status"], expected_status if i == len(pages) - 1 else "partial")
+                    pa = sp["audio"]
+                    self.assertEqual(pa["start_sample"], pos)
+                    self.assertEqual(pa["sample_count"], len(pcm(page)) // 2)
+                    pos += pa["sample_count"]
+                    self.assertEqual(pa["end_sample"], pos)
+                self.assertEqual(pos, audio["end_sample"])
+                self.assertEqual(b"".join(pcm(p) for p in pages), pcm(whole))
+                self.assertEqual(any(summary(p)["audio"]["pts_irregular"] for p in pages),
+                                 audio["pts_irregular"])
 
 
 if __name__ == "__main__":

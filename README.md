@@ -76,6 +76,6 @@ For other MCP clients or an existing marketplace, see [setup and tool reference]
 
 ClipScope keeps the raw video file on your machine, though your MCP client still sends tool arguments, metadata and extracted frames or audio to the remote model. Treat it as local preprocessing rather than fully offline inference.
 
-The repo includes 26 offline regression tests and has been verified in Codex with isolated marketplace and ZIP installs. Details are in [verification.md](verification.md).
+The repo includes 41 offline regression tests and has been verified in Codex with isolated marketplace and ZIP installs. Details (including historical v0.2.0 verification records and v0.3.0 pre-release candidate runs) are in [verification.md](verification.md).
 
 Licensed under [MIT](LICENSE).

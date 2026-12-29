@@ -141,9 +141,17 @@ def _wav(pcm):
     return output.getvalue()
 
 
+_SPACE_SLACK = 64
+
+
 def _block_cost(blocks):
     # Each additional block has one comma after the leading summary.
     return sum(1 + len(compact(block)) for block in blocks)
+
+
+def _record_cost(record, has_items):
+    # Double-encoded JSON byte delta for appending one record to frames/missing_frames.
+    return len(compact(compact(record))) - 2 + (1 if has_items else 0)
 
 
 class Page:
@@ -159,8 +167,10 @@ class Page:
         self.first_index, self.first_sample = self.index, self.pos
         self.frames, self.missing, self.blocks = [], [], []
         self.block_bytes = 0
+        self._record_bytes = 0
         self.pcm = bytearray()
         self.irregular = False
+        self._base_bytes = len(compact({"content": [text(self._summary("byte_budget"))], "isError": False}))
 
     def _summary(self, reason, audio=None):
         frames_done = self.index == self.count
@@ -194,13 +204,16 @@ class Page:
             label = {"frame": len(records) + 1, "sample_index": self.index,
                      "timestamp_seconds": record["timestamp_seconds"]}
             blocks = [text(label), {"type": "image", "data": b64(jpeg), "mimeType": "image/jpeg"}]
+        record_delta = _record_cost(record, bool(records))
         old_index, self.index = self.index, record["sample_end_index"]
         records.append(record)
         cost = _block_cost(blocks)
-        if cost > self._space():
+        est_space = self.limit - (self._base_bytes + self._record_bytes + record_delta) - self.block_bytes - 192
+        if est_space <= cost + _SPACE_SLACK and cost > self._space():
             records.pop()
             self.index = old_index
             return False
+        self._record_bytes += record_delta
         self.block_bytes += cost
         self.blocks.extend(blocks)
         return True

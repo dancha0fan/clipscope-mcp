@@ -141,9 +141,6 @@ def _wav(pcm):
     return output.getvalue()
 
 
-_SPACE_SLACK = 64
-
-
 def _block_cost(blocks):
     # Each additional block has one comma after the leading summary.
     return sum(1 + len(compact(block)) for block in blocks)
@@ -170,9 +167,8 @@ class Page:
         self._record_bytes = 0
         self.pcm = bytearray()
         self.irregular = False
-        self._base_bytes = len(compact({"content": [text(self._summary("byte_budget"))], "isError": False}))
 
-    def _summary(self, reason, audio=None):
+    def _summary(self, reason, audio=None, include_records=True):
         frames_done = self.index == self.count
         audio_done = self.pos == self.audio_stop
         done = frames_done and audio_done
@@ -182,7 +178,9 @@ class Page:
             "stop_reason": "end" if done else reason,
             "next_cursor": None if done else _cursor(self.binding, self.index, self.pos),
             "sample_count": self.count, "next_sample_index": self.index,
-            "frames": self.frames, "missing_frames": self.missing, "frames_done": frames_done,
+            "frames": self.frames if include_records else [],
+            "missing_frames": self.missing if include_records else [],
+            "frames_done": frames_done,
             "has_source_audio": self.src.audio is not None, "audio": audio,
             "audio_status": (self.audio_end_status if audio_done else
                              "partial" if self.pcm else "pending"),
@@ -191,10 +189,10 @@ class Page:
             "note": "Indices and sample ranges exclude the end. Clients may transmit media blocks.",
         }
 
-    def _space(self, audio=None):
+    def _space(self, audio=None, extra_record_bytes=0):
         # Leave room for the final stop reason, timing and a possible decoder error.
-        summary = text(self._summary("byte_budget", audio))
-        size = len(compact({"content": [summary], "isError": False}))
+        summary = text(self._summary("byte_budget", audio, include_records=False))
+        size = len(compact({"content": [summary], "isError": False})) + self._record_bytes + extra_record_bytes
         return self.limit - size - self.block_bytes - 192
 
     def _commit_frame(self, record, jpeg):
@@ -206,13 +204,11 @@ class Page:
             blocks = [text(label), {"type": "image", "data": b64(jpeg), "mimeType": "image/jpeg"}]
         record_delta = _record_cost(record, bool(records))
         old_index, self.index = self.index, record["sample_end_index"]
-        records.append(record)
         cost = _block_cost(blocks)
-        est_space = self.limit - (self._base_bytes + self._record_bytes + record_delta) - self.block_bytes - 192
-        if est_space <= cost + _SPACE_SLACK and cost > self._space():
-            records.pop()
+        if cost > self._space(extra_record_bytes=record_delta):
             self.index = old_index
             return False
+        records.append(record)
         self._record_bytes += record_delta
         self.block_bytes += cost
         self.blocks.extend(blocks)

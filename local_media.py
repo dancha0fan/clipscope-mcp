@@ -558,22 +558,34 @@ def stream_frames(src, start, end, rate, first_index, count, width, deadline):
 
 def audio_block(src, first, stop, deadline):
     """Decode [first, stop) on the absolute 16 kHz grid, with seek preroll."""
+    def decode(seek, left, right=None):
+        trim = f"atrim=start_pts={left}"
+        if right is not None:
+            trim += f":end_pts={right}"
+        af = f"aresample={SAMPLE_RATE}:ochl=mono:osf=s16,{trim},ashowinfo"
+        limit = ["-frames:a", "1"] if right is None else []
+        p = run([*_input(src, src.audio, seek), "-vn", "-af", af, *limit,
+                 "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"], deadline)
+        stamps = [(int(pts), int(size)) for pts, size in re.findall(
+            rb"^\[Parsed_ashowinfo_\d+ @ [^\r\n\]]+\][ \t]+\[info\][ \t]+n:[ \t]*\d+[ \t]+"
+            rb"pts:[ \t]*(-?\d+)[ \t][^\r\n]*?nb_samples:[ \t]*(\d+)\b",
+            p.stderr, re.MULTILINE)]
+        if bool(stamps) != bool(p.stdout) or any(size <= 0 for _, size in stamps):
+            raise MediaError("Inconsistent decoded audio sample count")
+        if stamps and stamps[0][0] < left:
+            raise MediaError("Audio does not start on the requested sample boundary")
+        # The filter can log more frames than the one sent to the probe output.
+        expected = sum(size for _, size in stamps) if right is not None else (
+            stamps[0][1] if stamps else 0)
+        if len(p.stdout) != 2 * expected:
+            raise MediaError("Inconsistent decoded audio sample count")
+        return p.stdout, stamps
+
     seek = max(0, math.floor(Fraction(first, SAMPLE_RATE) - src.origin) - 1)
-    af = (f"aresample={SAMPLE_RATE}:ochl=mono:osf=s16,"
-          f"atrim=start_pts={first}:end_pts={stop},ashowinfo")
-    p = run([*_input(src, src.audio, seek), "-vn", "-af", af,
-             "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"], deadline)
-    stamps = [(int(pts), int(size)) for pts, size in re.findall(
-        rb"^\[Parsed_ashowinfo_\d+ @ [^\r\n\]]+\][ \t]+\[info\][ \t]+n:[ \t]*\d+[ \t]+"
-        rb"pts:[ \t]*(-?\d+)[ \t][^\r\n]*?nb_samples:[ \t]*(\d+)\b",
-        p.stderr, re.MULTILINE)]
-    if not stamps and not p.stdout:
-        return b"", []
-    track_start = math.ceil((src.origin + (src.audio.start or Fraction(0))) * SAMPLE_RATE)
-    if not stamps or (stamps[0][0] != first and not (first <= max(0, track_start) and first < stamps[0][0] < stop)):
-        raise MediaError("Audio does not start on the requested sample boundary")
-    if len(p.stdout) != 2 * sum(size for _, size in stamps):
-        raise MediaError("Inconsistent decoded audio sample count")
+    raw, stamps = decode(seek, first, stop)
+    if seek and (not stamps or stamps[0][0] != first or sum(stamps[-1]) < stop):
+        # A seek can skip audio. Confirm missing boundaries from the beginning.
+        raw, stamps = decode(0, first, stop)
     overlap_limit = (int(src.audio.time_base * SAMPLE_RATE)
                      if src.audio.time_base > Fraction(1, SAMPLE_RATE) else 0)
     cursor = first
@@ -594,13 +606,17 @@ def audio_block(src, first, stop, deadline):
                 raise MediaError("Inconsistent decoded audio sample count")
             discontinuities.append((pts, cursor))
             if size > overlap:
-                out.extend(p.stdout[raw_offset + 2 * overlap:raw_offset + 2 * size])
+                out.extend(raw[raw_offset + 2 * overlap:raw_offset + 2 * size])
                 cursor = pts + size
             raw_offset += 2 * size
             prev_pts = pts
             continue
-        out.extend(p.stdout[raw_offset:raw_offset + 2 * size])
+        out.extend(raw[raw_offset:raw_offset + 2 * size])
         raw_offset += 2 * size
         cursor += size
         prev_pts = pts
+    # Pad a short or empty block only when a later frame proves an internal gap.
+    if cursor < stop and decode(0, stop)[1]:
+        discontinuities.append((cursor, stop))
+        out.extend(b"\x00\x00" * (stop - cursor))
     return bytes(out), discontinuities

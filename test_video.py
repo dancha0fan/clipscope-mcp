@@ -773,6 +773,41 @@ class Tests(unittest.TestCase):
         self.assertEqual(mid["audio"]["sample_count"], 32000)
         self.assertFalse(mid["audio"]["pts_irregular"])
 
+    def test_audio_internal_gaps_and_stream_end(self):
+        inputs = ["color=s=64x64:r=1:d=28", "sine=frequency=1000:sample_rate=16000:duration=28"]
+        # aselect drops whole 1024-sample frames according to their start PTS.
+        cases = [
+            ("continuous", "anull", None),
+            ("short", "aselect='not(between(t,6,10))'", (94 * 1024, 157 * 1024)),
+            ("long", "aselect='not(between(t,4,20))'", (63 * 1024, 313 * 1024)),
+            ("eof", "atrim=end=6", None),
+        ]
+        reference = command([*FFMPEG, "-f", "lavfi", "-i", inputs[1], "-f", "s16le", "pipe:1"])
+        for name, af, gap in cases:
+            path = self.root / f"{name}.mkv"
+            generate(path, inputs, ["-af", af, "-c:a", "pcm_s16le"])
+            expected = bytearray(reference)
+            if gap:
+                left, right = gap
+                expected[2 * left:2 * right] = bytes(2 * (right - left))
+            if name == "eof":
+                del expected[2 * 96000:]
+            for start, end in [(0, 28), (7, 14), (8, 16), (0, 7)]:
+                for budget in (8 * 1024 * 1024, 200000):
+                    with self.subTest(name=name, start=start, end=end, budget=budget):
+                        pages = list(self.pages(path.name, start, end, modalities=["audio"],
+                                                page_bytes=budget))
+                        data = b"".join(map(pcm, pages))
+                        self.assertTrue(data == expected[start * 32000:end * 32000])
+                        status = "stream_end" if name == "eof" else "complete"
+                        self.assertEqual(summary(pages[-1])["audio_status"], status)
+                        for page in pages:
+                            audio = summary(page)["audio"]
+                            if audio:
+                                intersects = bool(gap and audio["start_sample"] < right
+                                                  and audio["end_sample"] > left)
+                                self.assertEqual(audio["pts_irregular"], intersects)
+
     def test_audio_block_eof_and_negative_validation(self):
         deadline = time.monotonic() + 30
         fine_src = media.Source(
@@ -797,7 +832,9 @@ class Tests(unittest.TestCase):
 
         # Early stream end does NOT pad past last decoded frame
         early_stderr = b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:0 nb_samples:100\n"
-        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"\x01\x02" * 100, early_stderr)):
+        empty = subprocess.CompletedProcess([], 0, b"", b"")
+        early = subprocess.CompletedProcess([], 0, b"\x01\x02" * 100, early_stderr)
+        with mock.patch.object(media, "run", side_effect=[early, empty]):
             raw, gaps = media.audio_block(fine_src, 0, 1000, deadline)
             self.assertEqual((len(raw), gaps), (200, []))
 
@@ -840,13 +877,19 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(media.MediaError, "Inconsistent decoded audio sample count"):
                 media.audio_block(fine_src, 0, 1000, deadline)
 
-        # Mid-file (first > 0) starting after requested boundary must still raise MediaError
-        late_mid_stderr = b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:1050 nb_samples:100\n"
-        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"\x00" * 200, late_mid_stderr)):
-            with self.assertRaisesRegex(media.MediaError, "Audio does not start on the requested sample boundary"):
-                media.audio_block(fine_src, 1000, 2000, deadline)
+        # A late seek result alone cannot prove a gap.
+        late = subprocess.CompletedProcess([], 0, b"\x01\x02" * 100,
+            b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:48050 nb_samples:100\n")
+        full = subprocess.CompletedProcess([], 0, b"\x01\x02" * 150,
+            b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:48000 nb_samples:150\n")
+        for retry, gaps in [(late, [(48000, 48050)]), (full, [])]:
+            with mock.patch.object(media, "run", side_effect=[late, retry]) as run:
+                raw, actual = media.audio_block(fine_src, 48000, 48150, deadline)
+                self.assertEqual((raw, actual), (retry.stdout.rjust(300, b"\0"), gaps))
+                self.assertIn("-ss", run.call_args_list[0].args[0])
+                self.assertNotIn("-ss", run.call_args_list[1].args[0])
 
-        # Positive container origin: leading gap at track_start is padded; mid-stream or pre-first stamp raises MediaError
+        # Positive container origin: pad a leading gap and reject pre-first stamps.
         pos_origin_src = media.Source(
             self.fixture, Fraction(9997, 1000), Fraction(4),
             media.Track(0, Fraction(1, 1000), Fraction(0), Fraction(4)),
@@ -859,16 +902,12 @@ class Tests(unittest.TestCase):
             raw, gaps = media.audio_block(pos_origin_src, 159952, 160176, deadline)
             self.assertEqual(gaps, [(159952, 160000)])
             self.assertEqual(raw, b"\x00\x00" * 48 + pos_gap_pcm)
-        pos_mid_stderr = b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:161050 nb_samples:100\n"
-        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"\x00" * 200, pos_mid_stderr)):
-            with self.assertRaisesRegex(media.MediaError, "Audio does not start on the requested sample boundary"):
-                media.audio_block(pos_origin_src, 161000, 162000, deadline)
         pos_before_stderr = b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:159900 nb_samples:100\n"
         with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"\x00" * 200, pos_before_stderr)):
             with self.assertRaisesRegex(media.MediaError, "Audio does not start on the requested sample boundary"):
                 media.audio_block(pos_origin_src, 159952, 160176, deadline)
 
-        # Late-start audio track: leading gap at track_start is padded; mid-stream seek still raises MediaError
+        # Late-start audio track: leading gap at track_start is padded
         late_audio_src = media.Source(
             self.fixture, Fraction(0), Fraction(4),
             media.Track(0, Fraction(1, 1000), Fraction(0), Fraction(4)),
@@ -881,10 +920,6 @@ class Tests(unittest.TestCase):
             raw, gaps = media.audio_block(late_audio_src, 23952, 24176, deadline)
             self.assertEqual(gaps, [(23952, 24000)])
             self.assertEqual(raw, b"\x00\x00" * 48 + late_gap_pcm)
-        late_audio_mid_stderr = b"[Parsed_ashowinfo_1 @ 0x1] [info] n:0 pts:25050 nb_samples:100\n"
-        with mock.patch.object(media, "run", return_value=subprocess.CompletedProcess([], 0, b"\x00" * 200, late_audio_mid_stderr)):
-            with self.assertRaisesRegex(media.MediaError, "Audio does not start on the requested sample boundary"):
-                media.audio_block(late_audio_src, 25000, 26000, deadline)
 
         # FFmpeg failure raises MediaError
         failed = subprocess.CompletedProcess([], 1, b"", b"error")

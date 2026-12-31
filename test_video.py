@@ -1,6 +1,7 @@
 """Offline regression suite. Fixtures live only for the duration of the tests."""
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -1436,6 +1437,208 @@ class Tests(unittest.TestCase):
                 self.assertEqual(b"".join(pcm(p) for p in pages), pcm(whole))
                 self.assertEqual(any(summary(p)["audio"]["pts_irregular"] for p in pages),
                                  audio["pts_irregular"])
+
+    def test_incremental_page_bytes_parity_synthetic(self):
+        src = media.Source(
+            self.fixture, Fraction(0), Fraction(20),
+            media.Track(0, Fraction(1, 24), Fraction(0), Fraction(20)),
+            None, 160, 120, 24.0,
+        )
+        jpeg = b"\xff\xd8" + (b"\x11" * 600) + b"\xff\xd9"
+
+        def exact_space(page, audio=None, extra_record_bytes=0):
+            # Reference implementation that re-serializes all accumulated records.
+            summary_obj = page._summary("byte_budget", audio, include_records=True)
+            size = len(m.compact({"content": [m.text(summary_obj)], "isError": False})) + extra_record_bytes
+            return page.limit - size - page.block_bytes - 192
+
+        def make_items(count, include_missing=False):
+            items = []
+            for i in range(count):
+                if include_missing and i % 4 in (0, 2):
+                    items.append((
+                        {"sample_index": i, "sample_end_index": i + 1,
+                         "target_seconds": i / 10.0,
+                         "reason": "before_video_start" if i == 0 else "outside_window"},
+                        None,
+                    ))
+                else:
+                    items.append((
+                        {"sample_index": i, "sample_end_index": i + 1,
+                         "requested_seconds": i / 10.0, "timestamp_seconds": i / 10.0,
+                         "pts": i * 2, "time_base": "1/24", "bytes": len(jpeg)},
+                        jpeg,
+                    ))
+            return items
+
+        def paginate_synthetic(items, limit, use_exact=False):
+            pages = []
+            index = 0
+            count = len(items)
+            space_patch = (mock.patch.object(m.Page, "_space", exact_space)
+                           if use_exact else contextlib.nullcontext())
+            with space_patch, mock.patch.object(m.time, "monotonic", return_value=100.0):
+                while index < count:
+                    page = m.Page(src, Fraction(0), Fraction(count, 10), Fraction(10), 160,
+                                  ["frames"], b"parity-binding", (index, 0), limit, 100.0, 200.0)
+                    before_reject = None
+                    while index < count:
+                        rec, img = items[index]
+                        prev_record_bytes = page._record_bytes
+                        prev_len = (len(page.frames), len(page.missing))
+                        if not page._commit_frame(rec, img):
+                            before_reject = (prev_record_bytes, page._record_bytes,
+                                             prev_len, (len(page.frames), len(page.missing)))
+                            break
+                        index = page.index
+                    if before_reject is not None:
+                        self.assertEqual(before_reject[0], before_reject[1])
+                        self.assertEqual(before_reject[2], before_reject[3])
+                    # Verify _record_bytes matches exact serialized delta for frames + missing_frames
+                    exact_with = len(m.compact({"content": [m.text(page._summary("byte_budget"))],
+                                                "isError": False}).encode())
+                    exact_without = len(m.compact({
+                        "content": [m.text(page._summary("byte_budget", include_records=False))],
+                        "isError": False,
+                    }).encode())
+                    self.assertEqual(page._record_bytes, exact_with - exact_without)
+
+                    s = page._summary("byte_budget")
+                    content = [m.text(s), *page.blocks]
+                    wire_len = len(m.compact({"content": content, "isError": False}).encode())
+                    self.assertLessEqual(wire_len, limit)
+                    pages.append((
+                        [f["sample_index"] for f in s["frames"]],
+                        [f["sample_index"] for f in s["missing_frames"]],
+                        s["next_sample_index"],
+                        s["next_cursor"],
+                        s["status"],
+                    ))
+                    self.assertGreater(page.index, page.first_index)
+            return pages
+
+        # 1. Single-page dense frames: _commit_frame must never re-serialize accumulated records
+        dense_items = make_items(120, include_missing=False)
+        with mock.patch.object(m.time, "monotonic", return_value=100.0), \
+                mock.patch.object(m.Page, "_summary", wraps=m.Page._summary, autospec=True) as spy:
+            page = m.Page(src, Fraction(0), Fraction(12), Fraction(10), 160,
+                          ["frames"], b"dense-binding", None, m.MAX_PAGE_BYTES, 100.0, 200.0)
+            for rec, img in dense_items:
+                self.assertTrue(page._commit_frame(rec, img))
+            self.assertEqual(spy.call_count, len(dense_items))
+            self.assertTrue(all(call.kwargs.get("include_records") is False
+                                for call in spy.call_args_list))
+
+        # 2. Multi-page dense frames across tight page_bytes limits (including boundary offsets)
+        for limit in (3500, 4200, 4230, 4260, 7500, 20000):
+            with self.subTest(kind="dense", limit=limit):
+                inc = paginate_synthetic(dense_items, limit, use_exact=False)
+                exact = paginate_synthetic(dense_items, limit, use_exact=True)
+                self.assertEqual(inc, exact)
+
+        # 3. Mixed frames and missing_frames records across tight and loose limits
+        mixed_items = make_items(60, include_missing=True)
+        for limit in (2600, 3100, 5000, m.MAX_PAGE_BYTES):
+            with self.subTest(kind="mixed", limit=limit):
+                inc = paginate_synthetic(mixed_items, limit, use_exact=False)
+                exact = paginate_synthetic(mixed_items, limit, use_exact=True)
+                self.assertEqual(inc, exact)
+
+    def test_incremental_page_bytes_parity_end_to_end(self):
+        def exact_space(page, audio=None, extra_record_bytes=0):
+            summary_obj = page._summary("byte_budget", audio, include_records=True)
+            size = len(m.compact({"content": [m.text(summary_obj)], "isError": False})) + extra_record_bytes
+            return page.limit - size - page.block_bytes - 192
+
+        def collect(args, page_bytes, use_exact=False):
+            out = []
+            space_patch = (mock.patch.object(m.Page, "_space", exact_space)
+                           if use_exact else contextlib.nullcontext())
+            with space_patch, mock.patch.object(m.time, "monotonic", return_value=100.0):
+                for page in self.pages(*args, page_bytes=page_bytes):
+                    s = summary(page)
+                    out.append((
+                        s["frames"],
+                        s["missing_frames"],
+                        s["next_sample_index"],
+                        s["next_cursor"],
+                        s["status"],
+                        s["stop_reason"],
+                        s["audio"],
+                        s["audio_status"],
+                    ))
+            return out
+
+        cases = (
+            ("single_page_dense", ("fixture.mp4", 0, 3, 8, 128, ["frames"]), m.PAGE_BYTES),
+            ("multi_page_dense_tight", ("fixture.mp4", 0, 6, 10, 160, ["frames"]), 10000),
+            ("mixed_frames_and_missing", ("tail.mov", 0, 4, 4, 96, ["frames"]), 4000),
+            ("frames_and_audio_multi", ("fixture.mp4", 0, 3, 6, 128, ["frames", "audio"]), 18000),
+            ("frames_and_audio_single", ("fixture.mp4", 0, 2, 4, 128, ["frames", "audio"]), m.PAGE_BYTES),
+        )
+        for label, args, page_bytes in cases:
+            with self.subTest(case=label, page_bytes=page_bytes):
+                inc = collect(args, page_bytes, use_exact=False)
+                exact = collect(args, page_bytes, use_exact=True)
+                self.assertEqual(inc, exact)
+
+    def test_extreme_fps_page_boundary_parity(self):
+        # Regression test for PERF-1229-R1: at fps=1e300, sample_end_index and
+        # next_cursor grow by hundreds of bytes between frame 1 and frame 2,
+        # exceeding any fixed slack constant.
+        clip = self.root / "nob_3s_extreme_fps.mp4"
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=160x120:r=24:d=3",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+            "-c:v", "libx264", "-bf", "0", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest", str(clip),
+        ], check=True)
+
+        def exact_space(page, audio=None, extra_record_bytes=0):
+            summary_obj = page._summary("byte_budget", audio, include_records=True)
+            size = len(m.compact({"content": [m.text(summary_obj)], "isError": False})) + extra_record_bytes
+            return page.limit - size - page.block_bytes - 192
+
+        # Compute exact 2-frame wire size so we test both the exact boundary and 12018.
+        src = media.inspect(clip, time.monotonic() + 10)
+        probe_page = m.Page(src, Fraction(0), Fraction(3), Fraction(10**300), 160,
+                            ["frames"], b"probe", None, m.MAX_PAGE_BYTES,
+                            time.monotonic(), time.monotonic() + 10)
+        self.assertTrue(probe_page._add_frame())
+        self.assertTrue(probe_page._add_frame())
+        wire_two = len(m.compact({
+            "content": [m.text(probe_page._summary("byte_budget")), *probe_page.blocks],
+            "isError": False,
+        }))
+
+        def read_two_pages(limit, use_exact=False):
+            space_patch = (mock.patch.object(m.Page, "_space", exact_space)
+                           if use_exact else contextlib.nullcontext())
+            with space_patch, mock.patch.object(m.time, "monotonic", return_value=100.0):
+                p1 = m.read_segment(self.root, clip.name, 0, 3, fps=1e300, width=160,
+                                    modalities=["frames"], page_bytes=limit)
+                s1 = summary(p1)
+                self.assertLessEqual(len(m.compact({"content": p1, "isError": False})), limit)
+                p2 = None
+                if s1["next_cursor"]:
+                    p2 = m.read_segment(self.root, clip.name, 0, 3, fps=1e300, width=160,
+                                        modalities=["frames"], cursor=s1["next_cursor"],
+                                        page_bytes=limit)
+                    self.assertLessEqual(len(m.compact({"content": p2, "isError": False})), limit)
+                return p1, p2
+
+        for limit in (wire_two - 10, wire_two - 100, wire_two - 300, 12018):
+            with self.subTest(page_bytes=limit):
+                inc_p1, inc_p2 = read_two_pages(limit, use_exact=False)
+                ref_p1, ref_p2 = read_two_pages(limit, use_exact=True)
+                self.assertEqual(inc_p1, ref_p1)
+                self.assertEqual(inc_p2, ref_p2)
+                s1 = summary(inc_p1)
+                self.assertGreaterEqual(len(s1["frames"]), 1)
+                self.assertTrue(s1["next_cursor"])
+                if limit < wire_two:
+                    self.assertEqual(len(s1["frames"]), 1)
 
 
 if __name__ == "__main__":

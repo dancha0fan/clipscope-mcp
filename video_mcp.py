@@ -146,6 +146,11 @@ def _block_cost(blocks):
     return sum(1 + len(compact(block)) for block in blocks)
 
 
+def _record_cost(record, has_items):
+    # Double-encoded JSON byte delta for appending one record to frames/missing_frames.
+    return len(compact(compact(record))) - 2 + (1 if has_items else 0)
+
+
 class Page:
     def __init__(self, src, start, end, rate, width, modes, binding, progress,
                  limit, beginning, deadline):
@@ -159,10 +164,11 @@ class Page:
         self.first_index, self.first_sample = self.index, self.pos
         self.frames, self.missing, self.blocks = [], [], []
         self.block_bytes = 0
+        self._record_bytes = 0
         self.pcm = bytearray()
         self.irregular = False
 
-    def _summary(self, reason, audio=None):
+    def _summary(self, reason, audio=None, include_records=True):
         frames_done = self.index == self.count
         audio_done = self.pos == self.audio_stop
         done = frames_done and audio_done
@@ -172,7 +178,9 @@ class Page:
             "stop_reason": "end" if done else reason,
             "next_cursor": None if done else _cursor(self.binding, self.index, self.pos),
             "sample_count": self.count, "next_sample_index": self.index,
-            "frames": self.frames, "missing_frames": self.missing, "frames_done": frames_done,
+            "frames": self.frames if include_records else [],
+            "missing_frames": self.missing if include_records else [],
+            "frames_done": frames_done,
             "has_source_audio": self.src.audio is not None, "audio": audio,
             "audio_status": (self.audio_end_status if audio_done else
                              "partial" if self.pcm else "pending"),
@@ -181,10 +189,10 @@ class Page:
             "note": "Indices and sample ranges exclude the end. Clients may transmit media blocks.",
         }
 
-    def _space(self, audio=None):
+    def _space(self, audio=None, extra_record_bytes=0):
         # Leave room for the final stop reason, timing and a possible decoder error.
-        summary = text(self._summary("byte_budget", audio))
-        size = len(compact({"content": [summary], "isError": False}))
+        summary = text(self._summary("byte_budget", audio, include_records=False))
+        size = len(compact({"content": [summary], "isError": False})) + self._record_bytes + extra_record_bytes
         return self.limit - size - self.block_bytes - 192
 
     def _commit_frame(self, record, jpeg):
@@ -194,13 +202,14 @@ class Page:
             label = {"frame": len(records) + 1, "sample_index": self.index,
                      "timestamp_seconds": record["timestamp_seconds"]}
             blocks = [text(label), {"type": "image", "data": b64(jpeg), "mimeType": "image/jpeg"}]
+        record_delta = _record_cost(record, bool(records))
         old_index, self.index = self.index, record["sample_end_index"]
-        records.append(record)
         cost = _block_cost(blocks)
-        if cost > self._space():
-            records.pop()
+        if cost > self._space(extra_record_bytes=record_delta):
             self.index = old_index
             return False
+        records.append(record)
+        self._record_bytes += record_delta
         self.block_bytes += cost
         self.blocks.extend(blocks)
         return True
